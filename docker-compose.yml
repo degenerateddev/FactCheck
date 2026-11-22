@@ -1,0 +1,51 @@
+# Full stack:  docker compose up -d --build   ->  http://localhost:8000
+# Requires Docker Desktop (WSL2) with NVIDIA GPU support (for WhisperX).
+# Local LLMs come from LM Studio running on the host (not in Docker) - start its server on port 1234.
+
+services:
+  app:
+    build: .
+    image: factcheck-app
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      LMSTUDIO_URL: http://host.docker.internal:1234/v1   # LM Studio on the Windows host
+      SEARXNG_URL: http://searxng:8080
+      FACTCHECK_CONFIG: /app/host/config.yaml   # your ./config.yaml if present, else built-in example
+      HF_TOKEN: ${HF_TOKEN:-}   # passed through from your Windows environment (or .env) for diarization
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - factcheck-data:/app/data          # SQLite DB + downloaded audio
+      - model-cache:/root/.cache          # Whisper / alignment / pyannote models
+      # Project folder, read-only: picks up ./config.yaml (optional) and e.g. ./cookies.txt
+      # (set YTDLP_COOKIES_FILE=/app/host/cookies.txt in .env). Mounting the folder rather than the
+      # file avoids Docker creating an empty "config.yaml" directory when the file doesn't exist.
+      - ./:/app/host:ro
+    depends_on:
+      - searxng
+    restart: unless-stopped
+
+  searxng:
+    image: searxng/searxng:latest
+    ports:
+      - "127.0.0.1:8888:8080"   # host 8888 -> container 8080 (only needed for debugging)
+    volumes:
+      - ./searxng:/etc/searxng
+    environment:
+      - SEARXNG_BASE_URL=http://localhost:8888/
+    restart: unless-stopped
+
+volumes:
+  factcheck-data:
+  model-cache:

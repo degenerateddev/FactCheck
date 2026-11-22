@@ -1,0 +1,12 @@
+.env
+config.yaml
+data/
+__pycache__/
+.venv/
+.pytest_cache/
+node_modules/
+frontend/dist/
+*.wav
+cookies*.txt
+.dual-graph/
+CLAUDE.md

@@ -1,0 +1,13 @@
+**/node_modules
+**/.venv
+**/__pycache__
+**/.pytest_cache
+frontend/dist
+data
+cookies*
+.git
+.env
+config.yaml
+.claude
+.dual-graph
+*.wav

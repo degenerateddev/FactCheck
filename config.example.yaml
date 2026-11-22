@@ -1,0 +1,83 @@
+# Copy to config.yaml and adjust. ${VARS} are read from the environment / .env file.
+data_dir: ./data
+
+download:
+  # Instagram (and sometimes TikTok) need a logged-in session. Firefox works best on Windows
+  # (Chrome's app-bound cookie encryption blocks external readers).
+  cookies_from_browser: null   # e.g. firefox (native runs only - not available inside Docker)
+  cookies_file: ${YTDLP_COOKIES_FILE:-}   # Netscape cookies.txt path (Docker: /app/host/cookies.txt)
+  ffmpeg_location: null        # folder containing ffmpeg.exe if it's not on PATH
+
+transcription:
+  model: large-v3-turbo        # faster-whisper model; large-v3 for max accuracy
+  device: cuda
+  compute_type: float16
+  batch_size: 16
+  language: null               # null = auto-detect (de/en), or force "de" / "en"
+  diarize: true
+  hf_token: ${HF_TOKEN}        # needed for pyannote speaker diarization
+  diarization_model: pyannote/speaker-diarization-community-1
+
+llm:
+  # "provider/model" - provider is a key under `providers`, model is the provider's model id
+  default: lmstudio/qwen/qwen3-8b      # used for claim checks unless another model is picked in the UI
+  extraction: lmstudio/qwen/qwen3-8b   # used to extract claims from transcripts
+  timeout: 300
+  # Every provider caps output at 4096 tokens (enough for a claim list or a verdict) so a model
+  # that keeps generating can't hang a job. Override per provider with `max_tokens: N` (0 = off).
+  providers:
+    # Your existing LM Studio install: start its server (Developer tab, or `lms server start`).
+    # The UI lists whatever LLMs LM Studio has downloaded; `models` is only a fallback list.
+    lmstudio:
+      type: lmstudio
+      base_url: ${LMSTUDIO_URL:-http://localhost:1234/v1}
+      api_key: ${LMSTUDIO_API_KEY:-}       # only if you enabled auth in LM Studio's server settings
+      context_length: 16384                # models are loaded with this context (evidence prompts are long)
+      unload_before_transcribe: true       # free VRAM for WhisperX before each transcription
+      models: [qwen/qwen3-8b, gemma-3-27b-it]
+    # Alternative local server:
+    # ollama:
+    #   type: ollama
+    #   base_url: ${OLLAMA_URL:-http://localhost:11434}
+    #   num_ctx: 16384
+    #   models: [gpt-oss:20b]
+    groq:
+      type: openai
+      base_url: https://api.groq.com/openai/v1
+      api_key: ${GROQ_API_KEY}
+      models: [openai/gpt-oss-120b, openai/gpt-oss-20b, llama-3.3-70b-versatile]
+    gemini:
+      type: openai
+      base_url: https://generativelanguage.googleapis.com/v1beta/openai
+      api_key: ${GEMINI_API_KEY}
+      models: [gemini-2.5-flash, gemini-2.5-flash-lite]
+    openrouter:
+      type: openai
+      base_url: https://openrouter.ai/api/v1
+      api_key: ${OPENROUTER_API_KEY}
+      json_mode: false             # not every free model supports response_format
+      models: [openai/gpt-oss-120b:free, deepseek/deepseek-chat-v3.1:free]
+    mistral:
+      type: openai
+      base_url: https://api.mistral.ai/v1
+      api_key: ${MISTRAL_API_KEY}
+      models: [mistral-small-latest, mistral-medium-latest]
+    cerebras:
+      type: openai
+      base_url: https://api.cerebras.ai/v1
+      api_key: ${CEREBRAS_API_KEY}
+      models: [gpt-oss-120b]
+
+search:
+  provider: searxng             # searxng | tavily | none
+  searxng_url: ${SEARXNG_URL:-http://localhost:8888}
+  tavily_api_key: ${TAVILY_API_KEY}
+  factcheck_api_key: ${GOOGLE_FACTCHECK_API_KEY}   # Google Fact Check Tools API (free)
+  max_results: 5                # results per query
+  fetch_pages: 3                # how many result pages to read in full
+  page_chars: 3000
+  max_evidence: 12              # evidence items passed to the verdict model (after merging duplicates)
+  # Source reliability overrides (built-in lists: backend/app/search/credibility.py).
+  # source_overrides:
+  #   example-blog.de: low
+  #   my-trusted-source.org: high

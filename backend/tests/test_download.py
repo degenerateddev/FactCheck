@@ -91,3 +91,14 @@ def test_parse_youtube_post():
             "backstageAttachment": {"backstageImageRenderer": {"image": {"thumbnails": [{"url": "s"}, {"url": "l"}]}}}}
     page = "<script>var ytInitialData = " + json.dumps({"x": [{"backstagePostRenderer": post}]}) + ";</script>"
     assert parse_youtube(page) == {"text": "a b", "uploader": "Ch", "images": ["l"]}
+
+
+def test_dead_youtube_server_is_swapped_for_reachable_backup(monkeypatch):
+    up = {"rr5---sn-good.googlevideo.com", "www.example.com"}
+    monkeypatch.setattr(dl_mod, "_reachable", lambda host, cache: host in up)
+    dead = "https://rr5---sn-dead.googlevideo.com/videoplayback?mn=sn-dead%2Csn-good&fvip=5&sig=x"
+    info = {"entries": [{"formats": [{"url": dead}, {"url": "https://www.example.com/a"}]}]}
+    dl_mod.avoid_dead_servers(info)
+    fmts = info["entries"][0]["formats"]
+    assert fmts[0]["url"] == "https://rr5---sn-good.googlevideo.com/videoplayback?mn=sn-dead%2Csn-good&fvip=5&sig=x"
+    assert fmts[1]["url"] == "https://www.example.com/a"

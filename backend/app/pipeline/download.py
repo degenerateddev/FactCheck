@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import socket
 import subprocess
 import wave
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 PLATFORMS: dict[str, list[str]] = {
     "youtube": [r"(^|\.)youtube\.com$", r"^youtu\.be$", r"(^|\.)youtube-nocookie\.com$"],
@@ -67,6 +68,36 @@ def cached_download(out_dir: Path) -> DownloadResult | None:
 def save_result(out_dir: Path, res: DownloadResult) -> DownloadResult:
     (out_dir / META_FILE).write_text(json.dumps(asdict(res), ensure_ascii=False, indent=1), encoding="utf-8")
     return res
+
+
+def _reachable(host: str, cache: dict) -> bool:
+    if host not in cache:
+        try:
+            socket.create_connection((host, 443), timeout=3).close()
+            cache[host] = True
+        except OSError:
+            cache[host] = False
+    return cache[host]
+
+
+def avoid_dead_servers(info: dict | None, cache: dict | None = None) -> None:
+    """YouTube streams name one cache server plus backups (`mn`); a dead one fails the whole download, so
+    point formats on an unreachable server at a reachable backup.
+    shortcut: only checked before the download; a server dying mid-download still fails it, retry then."""
+    cache = {} if cache is None else cache
+    for entry in (info or {}).get("entries") or []:
+        avoid_dead_servers(entry, cache)
+    for fmt in (info or {}).get("formats") or []:
+        parsed = urlparse(fmt.get("url") or "")
+        host = parsed.hostname or ""
+        query = parse_qs(parsed.query)
+        if not host.endswith(".googlevideo.com") or "---" not in host or not query.get("mn") or _reachable(host, cache):
+            continue
+        prefixes = dict.fromkeys([host.split("---")[0], f"rr{query.get('fvip', ['1'])[0]}"])
+        for alt in (f"{pre}---{name}.googlevideo.com" for name in query["mn"][0].split(",") for pre in prefixes):
+            if alt != host and _reachable(alt, cache):
+                fmt["url"] = parsed._replace(netloc=alt).geturl()
+                break
 
 
 def ydl_options(cfg: dict) -> dict:
@@ -160,7 +191,9 @@ def download_audio(url: str, out_dir: Path, cfg: dict, on_progress=lambda msg, f
     }
 
     with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+        info = ydl.extract_info(url, download=False)
+        avoid_dead_servers(info)
+        info = ydl.process_ie_result(info, download=True)
         if info and info.get("entries"):  # e.g. X post / IG carousel with several videos: take first
             info = next((e for e in info["entries"] if e), info)
 

@@ -1,8 +1,8 @@
 import type { Job } from "../api";
 
 export const STEPS = [
-  { key: "download", label: "Download", active: "Downloading audio", icon: DownloadIcon },
-  { key: "transcribe", label: "Transcribe", active: "Transcribing speech", icon: WaveIcon },
+  { key: "download", label: "Download", active: "Downloading", icon: DownloadIcon },
+  { key: "transcribe", label: "Transcribe", active: "Reading the content", icon: WaveIcon },
   { key: "extract", label: "Extract claims", active: "Finding claims", icon: ListIcon },
 ] as const;
 
@@ -29,12 +29,12 @@ export default function PipelineProgress({ job, onRetry }: { job: Job; onRetry?:
   const failed = job.status === "error";
   const running = !failed && job.status !== "done";
   const saved = [
-    job.audio_path && states[0] === "done" && "audio",
+    states[0] === "done" && (job.audio_path ? "audio" : "post"),
     states[1] === "done" && "transcript",
   ].filter(Boolean) as string[];
 
   return (
-    <div className="rounded-xl bg-slate-50/80 p-4 ring-1 ring-slate-200/70">
+    <div className="card p-4 sm:p-5">
       <ol className="flex items-start">
         {STEPS.map((step, i) => {
           const st = states[i];
@@ -45,30 +45,30 @@ export default function PipelineProgress({ job, onRetry }: { job: Job; onRetry?:
                 <span
                   className={`relative flex h-10 w-10 items-center justify-center rounded-full transition-colors duration-500 ${
                     st === "done"
-                      ? "bg-emerald-500 text-white shadow-md shadow-emerald-500/25"
+                      ? "bg-emerald-400/15 text-emerald-300 ring-1 ring-emerald-400/30"
                       : st === "active"
-                        ? "bg-white text-sky-600 ring-2 ring-sky-500"
+                        ? "bg-accent/15 text-accent ring-2 ring-accent"
                         : st === "error"
-                          ? "bg-red-500 text-white shadow-md shadow-red-500/25"
-                          : "bg-white text-slate-400 ring-1 ring-slate-300"
+                          ? "bg-red-400/15 text-red-300 ring-1 ring-red-400/30"
+                          : "bg-surface text-faint ring-1 ring-line"
                   }`}
                 >
-                  {st === "active" && <span className="absolute inset-0 animate-ping rounded-full ring-2 ring-sky-400/60" />}
+                  {st === "active" && <span className="absolute inset-0 animate-ping rounded-full ring-2 ring-accent/50" />}
                   {st === "done" ? <CheckIcon /> : st === "error" ? <CrossIcon /> : <Icon />}
                 </span>
                 <span
                   className={`mt-2 text-xs font-semibold sm:text-sm ${
-                    st === "pending" ? "text-slate-400" : st === "error" ? "text-red-700" : "text-slate-800"
+                    st === "pending" ? "text-faint" : st === "error" ? "text-red-300" : "text-ink"
                   }`}
                 >
                   {step.label}
                 </span>
-                <span className="hidden text-[11px] text-slate-500 sm:block">
+                <span className="hidden text-[11px] text-muted sm:block">
                   {st === "done" ? "Saved" : st === "active" ? "In progress" : st === "error" ? "Failed" : "Waiting"}
                 </span>
               </div>
               {i < STEPS.length - 1 && (
-                <div className="mt-5 h-1 flex-1 overflow-hidden rounded-full bg-slate-200">
+                <div className="mt-5 h-1 flex-1 overflow-hidden rounded-full bg-line">
                   <div
                     className="h-full rounded-full bg-emerald-500 transition-all duration-700"
                     style={{ width: st === "done" ? "100%" : "0%" }}
@@ -82,7 +82,7 @@ export default function PipelineProgress({ job, onRetry }: { job: Job; onRetry?:
 
       <div className="mt-4">
         <div className="mb-1.5 flex items-baseline justify-between gap-3 text-sm">
-          <span className={`truncate ${failed ? "font-medium text-red-700" : "text-slate-600"}`}>
+          <span className={`truncate ${failed ? "font-medium text-red-300" : "text-muted"}`}>
             {failed
               ? `${STEPS[current]?.label ?? "Pipeline"} failed`
               : job.status === "queued"
@@ -91,26 +91,26 @@ export default function PipelineProgress({ job, onRetry }: { job: Job; onRetry?:
                   ? job.progress || STEPS[current]?.active
                   : job.progress}
           </span>
-          <span className="shrink-0 font-mono text-xs tabular-nums text-slate-500">{Math.round(fraction * 100)}%</span>
+          <span className="shrink-0 font-mono text-xs tabular-nums text-muted">{Math.round(fraction * 100)}%</span>
         </div>
         <ProgressBar fraction={fraction} tone={failed ? "error" : job.status === "done" ? "done" : "active"} />
       </div>
 
       {failed && (
-        <div className="mt-4 rounded-lg bg-red-50 p-3 text-sm text-red-800 ring-1 ring-red-200">
+        <div className="mt-4 rounded-lg bg-red-400/10 p-3 text-sm text-red-300 ring-1 ring-red-400/30">
           <pre className="max-h-40 overflow-auto whitespace-pre-wrap font-sans">{job.error}</pre>
           <div className="mt-3 flex flex-wrap items-center gap-3">
             {onRetry && (
               <button
                 onClick={onRetry}
-                className="rounded-md bg-red-600 px-3 py-1.5 text-sm font-medium text-white shadow-sm hover:bg-red-700"
+                className="btn btn-primary"
               >
                 Retry from {STEPS[current]?.label.toLowerCase() ?? "start"}
               </button>
             )}
             {saved.length > 0 && (
-              <span className="text-xs text-red-700/80">
-                Already saved: {saved.join(" and ")} — they won't be redone.
+              <span className="text-xs text-red-300">
+                Already saved: {saved.join(" and ")}. This won't be redone.
               </span>
             )}
           </div>
@@ -122,9 +122,9 @@ export default function PipelineProgress({ job, onRetry }: { job: Job; onRetry?:
 
 export function ProgressBar({ fraction, tone = "active", thin }: { fraction: number; tone?: "active" | "done" | "error"; thin?: boolean }) {
   const color =
-    tone === "error" ? "bg-red-500" : tone === "done" ? "bg-emerald-500" : "bg-gradient-to-r from-sky-500 to-emerald-500";
+    tone === "error" ? "bg-red-500" : tone === "done" ? "bg-emerald-500" : "bg-accent";
   return (
-    <div className={`${thin ? "h-1" : "h-2"} w-full overflow-hidden rounded-full bg-slate-200`}>
+    <div className={`${thin ? "h-1" : "h-2"} w-full overflow-hidden rounded-full bg-line`}>
       <div
         className={`relative h-full rounded-full ${color} transition-[width] duration-700 ease-out`}
         style={{ width: `${Math.max(tone === "active" ? 3 : 0, fraction * 100)}%` }}
@@ -146,12 +146,12 @@ export function MiniProgress({ job }: { job: Job }) {
             key={i}
             title={STEPS[i].label}
             className={`h-1.5 w-4 rounded-full ${
-              st === "done" ? "bg-emerald-500" : st === "active" ? "animate-pulse bg-sky-500" : st === "error" ? "bg-red-500" : "bg-slate-200"
+              st === "done" ? "bg-emerald-500" : st === "active" ? "animate-pulse bg-accent" : st === "error" ? "bg-red-500" : "bg-line"
             }`}
           />
         ))}
       </div>
-      <span className={`truncate text-xs ${job.status === "error" ? "text-red-600" : "text-slate-500"}`}>
+      <span className={`truncate text-xs ${job.status === "error" ? "text-red-300" : "text-muted"}`}>
         {job.status === "error" ? `${STEPS[current]?.label ?? "Pipeline"} failed` : job.progress || "Queued"}
         {job.status !== "error" && ` · ${Math.round(fraction * 100)}%`}
       </span>

@@ -14,10 +14,14 @@ from sqlmodel import delete, select
 from .config import get_config
 from .db import session
 from .models import ChatMessage, Check, Claim, Job, Segment
+from .pipeline.chat import transcript_excerpt
 from .pipeline.check import check_claim
 from .pipeline.claims import extract_claims
-from .pipeline.download import download_audio
-from .pipeline.transcribe import TranscriptSegment, transcribe
+from .pipeline.defense import defend
+from .pipeline.download import META_FILE, cached_download, convert_recording, download
+from .pipeline.post import read_post
+from .pipeline.transcribe import Transcript, TranscriptSegment, transcribe
+from .settings_store import record_used_sources
 
 log = logging.getLogger(__name__)
 
@@ -43,7 +47,20 @@ def _free_llm_vram():
             log.info("Unloaded %s models before transcription: %s", p.name, names)
 
 
+CHECK_TRANSCRIPT_CHARS = 2500  # transcript around the claim that a check gets to see
+
 STEPS = ["download", "transcribe", "extract"]
+# Checkpoint files that would make a step reuse its old output (names set by the steps themselves)
+_CHECKPOINTS = {"download": [META_FILE], "transcribe": ["whisper.json", "aligned.json"], "extract": ["claims_partial.json"]}
+
+
+def clear_checkpoints(job_id: int, step: str):
+    """Forget cached results of `step` and everything after it, so a redo really does the work again.
+    The audio, transcript and claims themselves stay until their replacement is ready."""
+    out_dir = Path(get_config()["data_dir"]) / "jobs" / str(job_id)
+    for st in STEPS[STEPS.index(step):]:
+        for name in _CHECKPOINTS[st]:
+            (out_dir / name).unlink(missing_ok=True)
 
 
 class _Reporter:
@@ -70,26 +87,45 @@ def run_job(job_id: int):
     out_dir = Path(cfg["data_dir"]) / "jobs" / str(job_id)
     report = _Reporter(job_id)
     completed = STEPS.index(job.step) + 1 if job.step in STEPS else 0
-    if completed >= 1 and not (job.audio_path and Path(job.audio_path).is_file()):
-        completed = 0  # audio was deleted - start over
+    if completed >= 1 and not (job.audio_path and Path(job.audio_path).is_file()) and not cached_download(out_dir):
+        completed = 0  # audio or post was deleted - start over
     try:
         if completed < 1:
-            job = _update(Job, job_id, status="downloading", progress="Downloading audio", step_progress=0.0, error=None)
-            dl = download_audio(job.url, out_dir, cfg, on_progress=report)
+            job = _update(Job, job_id, status="downloading", progress="Preparing recording" if job.platform == "recording" else "Downloading",
+                          step_progress=0.0, error=None)
+            if job.platform == "recording":
+                dl = convert_recording(job.title, out_dir, cfg)
+            else:
+                dl = download(job.url, job.platform, out_dir, cfg, on_progress=report)
             job = _update(Job, job_id, audio_path=dl.audio_path, title=dl.title, uploader=dl.uploader,
                           description=dl.description, duration=dl.duration, step="download")
 
         if completed < 2:
-            job = _update(Job, job_id, status="transcribing", progress="Preparing transcription", step_progress=0.0, error=None)
-            _free_llm_vram()
-            tr = transcribe(job.audio_path, cfg, on_progress=report, cache_dir=out_dir)
+            job = _update(Job, job_id, status="transcribing", progress="Preparing transcription" if job.audio_path else "Reading post",
+                          step_progress=0.0, error=None)
+            whisper_model = job.transcription_model
+            if job.audio_path:
+                _free_llm_vram()
+                whisper_model = whisper_model or cfg["transcription"]["model"]
+                tcfg = {**cfg, "transcription": {**cfg["transcription"], "model": whisper_model}}
+                tr = transcribe(job.audio_path, tcfg, on_progress=report, cache_dir=out_dir)
+            else:
+                extraction = job.extraction_model or cfg["llm"]["extraction"]
+                vision = cfg["llm"].get("vision") or extraction
+                post = cached_download(out_dir)
+                if post.images and vision != extraction:
+                    _free_llm_vram()  # two local models rarely fit on the GPU together
+                segments, post_warnings = read_post(post, vision, on_progress=report)
+                if post.images and vision != extraction:
+                    _free_llm_vram()
+                tr = Transcript(None, segments, post_warnings)
             with session() as s:
                 s.exec(delete(Segment).where(Segment.job_id == job_id))
                 for seg in tr.segments:
                     s.add(Segment(job_id=job_id, start=seg.start, end=seg.end, speaker=seg.speaker, text=seg.text))
                 s.commit()
             # Non-fatal problems (e.g. no speaker labels) are kept in `error` on a finished job
-            job = _update(Job, job_id, language=tr.language, step="transcribe")
+            job = _update(Job, job_id, language=tr.language, step="transcribe", transcription_model=whisper_model)
             warnings = "\n".join(tr.warnings) or None
         else:
             warnings = job.error
@@ -102,7 +138,8 @@ def run_job(job_id: int):
         cache_file = out_dir / "claims_partial.json"
         out_dir.mkdir(parents=True, exist_ok=True)
         claims = extract_claims(segments, model_spec, title=job.title, description=job.description,
-                                language=job.language, on_progress=report, cache_file=cache_file)
+                                language=job.language, on_progress=report, cache_file=cache_file,
+                                is_post=not job.audio_path)
         with session() as s:
             old_ids = [c.id for c in s.exec(select(Claim).where(Claim.job_id == job_id)).all()]
             if old_ids:
@@ -112,7 +149,7 @@ def run_job(job_id: int):
                 s.exec(delete(Check).where(Check.claim_id.in_(old_ids)))
                 s.exec(delete(Claim).where(Claim.job_id == job_id))
             for c in claims:
-                s.add(Claim(job_id=job_id, **c.model_dump()))
+                s.add(Claim(job_id=job_id, **c.model_dump(exclude={"stance"})))
             s.commit()
         cache_file.unlink(missing_ok=True)  # finished: a later re-extract should ask the model again
         _update(Job, job_id, status="done", step="extract", progress=f"{len(claims)} claims found",
@@ -122,23 +159,59 @@ def run_job(job_id: int):
         _update(Job, job_id, status="error", error=str(e)[:2000], progress="", step_progress=None)
 
 
-def run_check(check_id: int):
+def _load_check(check_id: int):
+    """(check, claim, job, segments) plus the context and what-was-said text a check or defense gets."""
     with session() as s:
         chk = s.get(Check, check_id)
         claim = s.get(Claim, chk.claim_id) if chk else None
         job = s.get(Job, claim.job_id) if claim else None
+        segments = list(s.exec(select(Segment).where(Segment.job_id == claim.job_id).order_by(Segment.start))) if claim else []
     if not chk or not claim:
+        return None
+    context = " | ".join(x for x in [job.title, job.uploader, job.platform] if x) if job else None
+    said = "\n".join(x for x in [
+        claim.context and f"Meaning: {claim.context}",
+        claim.quote and f"Original wording: {claim.quote}",
+        segments and "Transcript: " + transcript_excerpt(segments, claim.timestamp, CHECK_TRANSCRIPT_CHARS)] if x)
+    return chk, claim, job, context, said
+
+
+def run_check(check_id: int):
+    loaded = _load_check(check_id)
+    if not loaded:
         return
+    chk, claim, job, context, said = loaded
     try:
         _update(Check, check_id, status="running", progress="Starting")
-        context = " | ".join(x for x in [job.title, job.uploader, job.platform] if x) if job else None
-        res = check_claim(claim.text, chk.model, speaker=claim.speaker, context=context,
+        res = check_claim(claim.text, chk.model, speaker=claim.speaker, context=context, said=said,
                           language=job.language if job else None,
                           on_progress=lambda m: _update(Check, check_id, progress=m))
+        record_used_sources(res["sources"])
         _update(Check, check_id, status="done", progress="", **res)
     except Exception as e:
         log.error("Check %s failed: %s", check_id, traceback.format_exc())
         _update(Check, check_id, status="error", error=str(e)[:2000], progress="")
+
+
+def run_defense(check_id: int):
+    loaded = _load_check(check_id)
+    if not loaded or not loaded[0].defense:
+        return
+    chk, claim, job, context, said = loaded
+    base = {"status": "running", "model": chk.defense.get("model") or chk.model}
+
+    def progress(msg: str):
+        _update(Check, check_id, defense={**base, "progress": msg})
+
+    try:
+        progress("Starting")
+        res = defend(chk.verdict, chk.reasoning or "", chk.sources, claim.text, base["model"], speaker=claim.speaker,
+                     context=context, said=said, language=job.language if job else None, on_progress=progress)
+        record_used_sources(res["sources"])
+        _update(Check, check_id, defense={**base, **res, "status": "done", "progress": ""})
+    except Exception as e:
+        log.error("Defense of check %s failed: %s", check_id, traceback.format_exc())
+        _update(Check, check_id, defense={**base, "status": "error", "error": str(e)[:2000], "progress": ""})
 
 
 class Worker:
@@ -161,6 +234,9 @@ class Worker:
     def submit_check(self, check_id: int):
         self.checks.submit(run_check, check_id)
 
+    def submit_defense(self, check_id: int):
+        self.checks.submit(run_defense, check_id)
+
     def _recover(self):
         """Re-queue work interrupted by a server restart; it resumes after the last finished step."""
         with session() as s:
@@ -168,6 +244,9 @@ class Worker:
                 self.submit_job(job.id)
             for chk in s.exec(select(Check).where(Check.status.in_(["pending", "running"]))):
                 self.submit_check(chk.id)
+            for chk in s.exec(select(Check).where(Check.status == "done")):
+                if (chk.defense or {}).get("status") in ("pending", "running"):
+                    self.submit_defense(chk.id)
 
 
 worker = Worker()

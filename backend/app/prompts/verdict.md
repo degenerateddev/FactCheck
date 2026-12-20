@@ -13,6 +13,8 @@ Verdict scale:
 {{SOURCE_POLICY}}
 
 Critical rules:
+- Judge the claim as it was meant. WHAT WAS SAID IN THE VIDEO shows the conversation around it: use it only to
+  understand the claim (who, what, when, irony, quoting someone else). It is never evidence that the claim is true.
 - Reports that someone CLAIMS X are not evidence that X is true. "Article says officials allege X" or
   "X is being reported" only proves the allegation exists. Look for independent confirmation of X itself.
 - The number of pages repeating a claim is not evidence. Items marked "SAME TEXT ALSO PUBLISHED BY ..."

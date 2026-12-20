@@ -1,7 +1,9 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from app import main, settings_store
+from app import main, settings_store, worker
+from app.db import session
+from app.models import Check, Claim, Job
 from app.pipeline.check import verdict_system_prompt
 from app.search.credibility import rate
 
@@ -21,7 +23,8 @@ def client(monkeypatch):
 
 def test_prompt_edit_and_reset(client):
     prompts = {p["name"]: p for p in client.get("/api/settings/prompts").json()}
-    assert set(prompts) == {"verdict", "search_queries", "extract_claims", "chat"}
+    assert set(prompts) == {"verdict", "search_queries", "extract_claims", "review_claims", "chat",
+                            "defense_queries", "defense", "defense_verdict"}
     assert not prompts["verdict"]["customized"] and "{{SOURCE_POLICY}}" in prompts["verdict"]["value"]
 
     r = client.put("/api/settings/prompts/verdict", json={"value": "Be strict.\n{{SOURCE_POLICY}}"})
@@ -74,3 +77,36 @@ def test_user_source_list_overrides_builtin(client):
     assert client.delete("/api/sources/propaganda-blog.example").status_code == 200
     assert rate("https://propaganda-blog.example/a").tier == "unknown"
     assert client.delete("/api/sources/propaganda-blog.example").status_code == 404
+
+
+def test_used_sources_are_listed_once_per_site_and_rankable(client, monkeypatch):
+    def src(*urls, kind="web"):
+        return [{"url": u, "kind": kind} for u in urls]
+
+    results = [src("https://de.wikipedia.org/a", "https://en.wikipedia.org/b", "https://www.some-blog.com/x",
+                   "https://one.substack.com/p", "https://two.substack.com/p", "not a url"),
+               src("https://m.some-blog.com/y") + src("https://small-checker.org/z", kind="factcheck")]
+    monkeypatch.setattr(worker, "check_claim", lambda *a, **k: {"verdict": "mixed", "sources": results.pop(0)})
+    with session() as s:
+        job = Job(url="https://youtu.be/used", platform="youtube", status="done")
+        s.add(job)
+        s.commit()
+        claim = Claim(job_id=job.id, text="c")
+        s.add(claim)
+        s.commit()
+        checks = [Check(claim_id=claim.id, model="fake/model") for _ in results]
+        s.add_all(checks)
+        s.commit()
+    for c in checks:
+        worker.run_check(c.id)
+    client.delete(f"/api/jobs/{job.id}")  # the list outlives the checks
+
+    used = {u["domain"]: u for u in client.get("/api/sources").json()["used"]}
+    assert {d: used[d]["checks"] for d in ("wikipedia.org", "some-blog.com", "one.substack.com", "two.substack.com")} == {
+        "wikipedia.org": 1, "some-blog.com": 2, "one.substack.com": 1, "two.substack.com": 1}
+    assert not any("wikipedia.org" in d and d != "wikipedia.org" for d in used) and all("." in d for d in used)
+    assert used["some-blog.com"]["tier"] == "unknown" and used["small-checker.org"]["tier"] == "high"
+
+    client.post("/api/sources", json={"domain": "some-blog.com", "tier": "low"})
+    used = {u["domain"]: u for u in client.get("/api/sources").json()["used"]}
+    assert used["some-blog.com"]["tier"] == "low" and rate("https://m.some-blog.com/y").tier == "low"

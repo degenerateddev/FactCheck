@@ -14,6 +14,8 @@ import re
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
+from courlan import extract_domain
+
 from ..config import get_config
 
 # Each entry: domain suffix -> short reason shown to the model.
@@ -116,6 +118,18 @@ class Rating:
 def domain_of(url: str) -> str:
     host = (urlparse(url).hostname or "").lower()
     return host[4:] if host.startswith("www.") else host
+
+
+# Platforms where every subdomain is a publication of its own.
+# shortcut: common hosts only, add more here when unrelated sites show up merged into one.
+SHARED_HOSTS = {"substack.com", "blogspot.com", "wordpress.com", "github.io", "medium.com", "tumblr.com"}
+
+
+def publication_of(url: str) -> str:
+    """The site behind a URL without language/mobile/section subdomains: de.wikipedia.org -> wikipedia.org."""
+    host = domain_of(url)
+    site = (extract_domain(url) or host).removeprefix("www.")
+    return host if site in SHARED_HOSTS else site
 
 
 def _suffix_lookup(host: str, table: dict[str, str]) -> str | None:

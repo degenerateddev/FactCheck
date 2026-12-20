@@ -8,3 +8,19 @@ search:
   formats:
     - html
     - json
+# The stock default engines (brave, duckduckgo, google cse) rate-limit / CAPTCHA
+# self-hosted instances quickly. Enable extra engines so a few blocked ones
+# don't leave every search empty.
+engines:
+  - name: bing
+    disabled: false
+  - name: mojeek
+    disabled: false
+  - name: startpage
+    disabled: false
+  - name: presearch
+    disabled: false
+  - name: yandex
+    disabled: false
+  - name: wikipedia
+    disabled: false

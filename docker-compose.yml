@@ -22,7 +22,7 @@ services:
       LMSTUDIO_URL: http://host.docker.internal:1234/v1   # LM Studio on the Windows host
       SEARXNG_URL: http://searxng:8080
       FACTCHECK_CONFIG: /app/host/config.yaml   # your ./config.yaml if present, else built-in example
-      HF_TOKEN: ${HF_TOKEN:-}   # passed through from your Windows environment (or .env) for diarization
+      # HF_TOKEN (speaker labels) comes from .env only: listing it here would let a Windows HF_TOKEN override it
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

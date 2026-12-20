@@ -33,6 +33,7 @@ DEFAULTS: dict[str, Any] = {
     "llm": {
         "default": "lmstudio/qwen/qwen3-8b",
         "extraction": "lmstudio/qwen/qwen3-8b",
+        "vision": None,  # reads images of posts; None = use the extraction model
         "timeout": 300,
         "providers": {
             "lmstudio": {"type": "lmstudio", "base_url": "http://localhost:1234/v1", "context_length": 16384,

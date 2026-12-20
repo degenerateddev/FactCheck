@@ -10,10 +10,11 @@ from copy import deepcopy
 from pathlib import Path
 from urllib.parse import urlparse
 
+from sqlalchemy.dialects.sqlite import insert
 from sqlmodel import select
 
 from .db import session
-from .models import Setting, SourceRule, now
+from .models import Setting, SourceRule, UsedSource, now
 
 PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 
@@ -21,7 +22,11 @@ PROMPTS = {
     "verdict": "Verdict (judging a claim against the evidence)",
     "search_queries": "Search queries (what to search for)",
     "extract_claims": "Claim extraction (finding checkable claims in a transcript)",
+    "review_claims": "Claim review (does each claim match what the speaker meant?)",
     "chat": "Chat (follow-up questions about a check)",
+    "defense_queries": "Defense search (what the speaker's lawyer searches for)",
+    "defense": "Defense (the lawyer argues for the speaker)",
+    "defense_verdict": "Final ruling (check vs. defense)",
 }
 
 TIERS = ("high", "unknown", "low")
@@ -241,3 +246,30 @@ def delete_rule(domain: str) -> bool:
         s.commit()
     _invalidate()
     return True
+
+
+# ---------- sources used in checks ----------
+def record_used_sources(sources: list[dict]) -> None:
+    """Add the sites behind one check's sources to the project-wide list, each counted once per check."""
+    from .search.credibility import publication_of
+
+    sites = {publication_of(x["url"]): x["kind"] for x in sources}
+    with session() as s:
+        for domain, kind in sites.items():
+            if "." in domain:  # an upsert, because checks can finish at the same time
+                s.exec(insert(UsedSource).values(domain=domain, kind=kind, checks=1).on_conflict_do_update(
+                    index_elements=["domain"], set_={"kind": kind, "checks": UsedSource.checks + 1}))
+        s.commit()
+
+
+def list_used_sources() -> list[dict]:
+    """Most used first, with the rating the next check would give each site."""
+    from .search.credibility import rate
+
+    with session() as s:
+        rows = s.exec(select(UsedSource).order_by(UsedSource.checks.desc(), UsedSource.domain)).all()
+    out = []
+    for r in rows:
+        rating = rate(f"https://{r.domain}", r.kind)
+        out.append({"domain": r.domain, "checks": r.checks, "tier": rating.tier, "reason": rating.reason})
+    return out

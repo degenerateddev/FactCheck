@@ -73,6 +73,9 @@ def build_context(check: Check, claim: Claim, job: Job | None, segments: list[Se
     if claim.quote and claim.quote != claim.text:
         parts.append(f"Original wording: \"{claim.quote}\"")
 
+    if claim.context:
+        parts.append(f"Meaning in the video: {claim.context}")
+
     parts += ["", "=== CHECK RESULT ===", f"Checked by: {check.model}",
               f"Verdict: {VERDICT_LABEL.get(check.verdict or '', check.verdict or '-')}"
               + (f" (confidence {round((check.confidence or 0) * 100)}%)" if check.confidence is not None else ""),
@@ -94,6 +97,19 @@ def build_context(check: Check, claim: Claim, job: Job | None, segments: list[Se
             parts.append(line)
     else:
         parts.append("Sources: none retrieved.")
+
+    d = check.defense or {}
+    if d.get("status") == "done":
+        parts += ["", "=== DEFENSE (the speaker's lawyer argued against the verdict; a judge then ruled) ===",
+                  f"Argument:\n{d.get('argument', '-').strip()}"]
+        for src in d.get("sources") or []:
+            if not src.get("uncited"):
+                parts.append(f"- defense source: {src.get('title') or '-'} | {src.get('url')} | "
+                             f"reliability: {src.get('credibility', 'unknown')}"
+                             + (f"\n    quote: \"{src['quote']}\"" if src.get("quote") else ""))
+        parts += [f"FINAL VERDICT (replaces the one above): {VERDICT_LABEL.get(d.get('verdict', ''), d.get('verdict'))}"
+                  + (f" (confidence {round((d.get('confidence') or 0) * 100)}%)" if d.get("confidence") is not None else ""),
+                  f"Judge's reasoning:\n{(d.get('reasoning') or '-').strip()}"]
     return "\n".join(parts)
 
 

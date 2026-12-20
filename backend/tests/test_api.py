@@ -1,7 +1,10 @@
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 
 from app import main
+from app.config import get_config
 from app.db import session
 from app.models import Claim, Job
 
@@ -12,6 +15,7 @@ def client(monkeypatch):
     monkeypatch.setattr(main.worker, "start", lambda: None)
     monkeypatch.setattr(main.worker, "submit_job", lambda jid: submitted["jobs"].append(jid))
     monkeypatch.setattr(main.worker, "submit_check", lambda cid: submitted["checks"].append(cid))
+    monkeypatch.setattr(main.worker, "submit_defense", lambda cid: submitted.setdefault("defenses", []).append(cid))
     with TestClient(main.app) as c:
         c.submitted = submitted
         yield c
@@ -109,3 +113,46 @@ def test_transcript_excerpt_windows_around_claim():
     out = transcript_excerpt(segs, around=1000, budget=1000)
     assert "line 100 " in out and "line 0 " not in out and "line 199 " not in out and out.startswith("(excerpt")
     assert transcript_excerpt(segs[:3], around=None).startswith("(full transcript)")
+
+
+def test_upload_recording(client):
+    def post(body, content_type="audio/webm;codecs=opus"):
+        return client.post("/api/recordings?title=Call", content=body, headers={"Content-Type": content_type})
+
+    job = post(b"sound").json()
+    assert (job["platform"], job["title"]) == ("recording", "Call") and client.submitted["jobs"] == [job["id"]]
+    jobs_dir = Path(get_config()["data_dir"]) / "jobs"
+    assert (jobs_dir / str(job["id"]) / "recording.webm").read_bytes() == b"sound"
+    assert post(b"").status_code == 400 and post(b"x", "text/plain").status_code == 415
+    assert not list(jobs_dir.glob("upload-*"))
+
+
+def test_defend_only_false_or_mixed_checks(client):
+    from app.models import Check
+
+    with session() as s:
+        job = Job(url="https://youtu.be/z", platform="youtube", status="done")
+        s.add(job)
+        s.commit()
+        s.refresh(job)
+        claim = Claim(job_id=job.id, text="Claim")
+        s.add(claim)
+        s.commit()
+        s.refresh(claim)
+        checks = [Check(claim_id=claim.id, model="fake/model", status="done", verdict="true",
+                        sources=[{"url": "https://a.b", "kind": "web", "text": "long page"}]),
+                  Check(claim_id=claim.id, model="fake/model"),
+                  Check(claim_id=claim.id, model="fake/model", status="done", verdict="false")]
+        s.add_all(checks)
+        s.commit()
+        ids = [c.id for c in checks]
+
+    assert client.post(f"/api/checks/{ids[0]}/defend", json={}).status_code == 409
+    assert client.post(f"/api/checks/{ids[1]}/defend", json={}).status_code == 409
+    assert client.post("/api/checks/999999/defend", json={}).status_code == 404
+    r = client.post(f"/api/checks/{ids[2]}/defend", json={"model": "fake/model"})
+    assert r.status_code == 200 and r.json()["defense"]["status"] == "pending"
+    assert client.submitted["defenses"] == [ids[2]]
+    assert client.post(f"/api/checks/{ids[2]}/defend", json={}).status_code == 409  # already running
+    polled = client.get(f"/api/jobs/{job.id}").json()["claims"][0]["checks"]
+    assert all("text" not in src for c in polled for src in c["sources"])  # saved texts stay on the server

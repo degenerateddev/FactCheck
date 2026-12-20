@@ -22,6 +22,7 @@ llm:
   # "provider/model" - provider is a key under `providers`, model is the provider's model id
   default: lmstudio/qwen/qwen3-8b      # used for claim checks unless another model is picked in the UI
   extraction: lmstudio/qwen/qwen3-8b   # used to extract claims from transcripts
+  vision: lmstudio/qwen/qwen3-vl-8b    # reads the images of posts; must be a model that accepts images
   timeout: 300
   # Every provider caps output at 4096 tokens (enough for a claim list or a verdict) so a model
   # that keeps generating can't hang a job. Override per provider with `max_tokens: N` (0 = off).

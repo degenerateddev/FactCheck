@@ -48,19 +48,19 @@ export default function CheckChat({ checkId, model }: { checkId: number; model: 
   const empty = messages !== null && messages.length === 0 && !pending;
 
   return (
-    <div className="space-y-2 rounded-lg border border-slate-200 bg-white p-2">
-      <div className="flex items-center gap-2 text-xs text-slate-500">
+    <div className="space-y-2 rounded-lg border border-line bg-surface p-2">
+      <div className="flex items-center gap-2 text-xs text-muted">
         <span>
-          Chat with <span className="font-medium text-slate-700">{model}</span> about this check
+          Chat with <span className="font-medium text-ink">{model}</span> about this check
         </span>
         {messages && messages.length > 0 && (
-          <button onClick={clear} disabled={!!pending} className="ml-auto text-slate-400 hover:text-red-600 disabled:opacity-50">
+          <button onClick={clear} disabled={!!pending} className="ml-auto text-faint hover:text-red-300 disabled:opacity-50">
             clear chat
           </button>
         )}
       </div>
 
-      {messages === null && !err && <div className="text-xs text-slate-400">Loading…</div>}
+      {messages === null && !err && <div className="text-xs text-faint">Loading…</div>}
 
       {empty && (
         <div className="flex flex-wrap gap-1.5">
@@ -68,7 +68,7 @@ export default function CheckChat({ checkId, model }: { checkId: number; model: 
             <button
               key={q}
               onClick={() => send(q)}
-              className="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-600 hover:bg-sky-50 hover:text-sky-700"
+              className="rounded-full border border-line px-2.5 py-1 text-xs text-muted hover:border-faint hover:text-ink"
             >
               {q}
             </button>
@@ -82,8 +82,8 @@ export default function CheckChat({ checkId, model }: { checkId: number; model: 
           {pending && (
             <>
               <Bubble role="user" content={pending} />
-              <div className="flex items-center gap-2 text-xs text-slate-500">
-                <span className="h-3 w-3 animate-spin rounded-full border-2 border-slate-300 border-t-slate-600" />
+              <div className="flex items-center gap-2 text-xs text-muted">
+                <span className="h-3 w-3 animate-spin rounded-full border-2 border-line border-t-ink" />
                 {model} is thinking…
               </div>
             </>
@@ -92,7 +92,7 @@ export default function CheckChat({ checkId, model }: { checkId: number; model: 
         </div>
       )}
 
-      {err && <div className="rounded bg-red-50 p-1.5 text-xs text-red-700">{err}</div>}
+      {err && <div className="rounded bg-red-400/10 p-1.5 text-xs text-red-300">{err}</div>}
 
       <form
         onSubmit={(e) => {
@@ -111,13 +111,15 @@ export default function CheckChat({ checkId, model }: { checkId: number; model: 
             }
           }}
           rows={1}
-          placeholder="Ask about the verdict, the sources, or the video…  (Enter to send, Shift+Enter for a new line)"
-          className="min-h-[2.25rem] flex-1 resize-y rounded border border-slate-300 p-1.5 text-sm"
+          aria-label="Message"
+          title="Enter to send, Shift+Enter for a new line"
+          placeholder="Ask about the verdict, the sources or the content"
+          className="min-h-[2.25rem] field flex-1 resize-y"
         />
         <button
           type="submit"
           disabled={!draft.trim() || !!pending}
-          className="self-end rounded bg-slate-900 px-3 py-1.5 text-sm text-white disabled:opacity-40"
+          className="btn btn-primary self-end"
         >
           Send
         </button>
@@ -132,7 +134,7 @@ function Bubble({ role, content }: { role: ChatMessage["role"]; content: string 
     <div className={`flex ${user ? "justify-end" : "justify-start"}`}>
       <div
         className={`max-w-[85%] whitespace-pre-wrap break-words rounded-lg px-2.5 py-1.5 text-sm ${
-          user ? "bg-sky-600 text-white" : "bg-slate-100 text-slate-800"
+          user ? "bg-accent/20 text-ink" : "bg-raised text-ink"
         }`}
       >
         {content}

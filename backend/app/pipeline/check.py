@@ -132,6 +132,8 @@ def format_evidence(evidence: list[SearchResult]) -> str:
                 f"SOURCE RELIABILITY: {rating}")
         if e.kind == "factcheck" and e.rating:
             head += f"\nFACT-CHECK RATING: {e.publisher}: {e.rating}"
+        if e.extra.get("label"):
+            head += f"\n{e.extra['label']}"
         copies = e.extra.get("copies") or []
         if copies:
             doms = ", ".join(f"{c['domain']} ({c['tier']})" for c in copies[:8])
@@ -142,7 +144,7 @@ def format_evidence(evidence: list[SearchResult]) -> str:
 
 
 def check_claim(claim_text: str, model_spec: str, *, speaker: str | None = None, context: str | None = None,
-                language: str | None = None, on_progress=lambda m: None) -> dict:
+                said: str | None = None, language: str | None = None, on_progress=lambda m: None) -> dict:
     provider, model = resolve(model_spec)
     today = date.today().isoformat()
     policy = get_policy()
@@ -152,7 +154,8 @@ def check_claim(claim_text: str, model_spec: str, *, speaker: str | None = None,
         provider, model,
         [
             {"role": "system", "content": get_prompt("search_queries")},
-            {"role": "user", "content": f"Today: {today}\nContext: {context or '-'}\nClaim: {claim_text}"},
+            {"role": "user", "content": f"Today: {today}\nContext: {context or '-'}\n"
+                                        f"WHAT WAS SAID IN THE VIDEO:\n{said or '-'}\n\nClaim: {claim_text}"},
         ],
         Queries,
     )
@@ -160,10 +163,14 @@ def check_claim(claim_text: str, model_spec: str, *, speaker: str | None = None,
 
     evidence = gather_evidence(claim_text, queries, language, on_progress, policy=policy)
     if not evidence:
+        if get_search_provider() is None:
+            why = "No search provider is configured. Configure SearXNG or Tavily in config.yaml."
+        else:
+            why = ("The search provider returned no results. If you use SearXNG, its upstream engines may be "
+                   "rate-limited or CAPTCHA-blocked - check `unresponsive_engines` in its JSON response or its logs.")
         return {
             "verdict": "unverifiable", "confidence": 0.0, "queries": queries, "sources": [],
-            "reasoning": "No evidence could be retrieved (search provider not configured or no results). "
-                         "Configure SearXNG or Tavily in config.yaml.",
+            "reasoning": f"No evidence could be retrieved. {why}",
         }
 
     on_progress("Judging claim")
@@ -174,6 +181,7 @@ def check_claim(claim_text: str, model_spec: str, *, speaker: str | None = None,
             {
                 "role": "user",
                 "content": f"Today: {today}\nContext (video): {context or '-'}\nSpeaker: {speaker or '-'}\n\n"
+                           f"WHAT WAS SAID IN THE VIDEO:\n{said or '-'}\n\n"
                            f"CLAIM: {claim_text}\n\nEVIDENCE:\n{format_evidence(evidence)}",
             },
         ],
@@ -202,13 +210,16 @@ def check_claim(claim_text: str, model_spec: str, *, speaker: str | None = None,
 
 
 def _cred(e: SearchResult) -> dict:
+    """Rating plus the text the model saw, so a later defense judge can read the source itself."""
+    copies = e.extra.get("copies") or []
     return {"credibility": e.extra.get("tier", "unknown"), "credibility_reason": e.extra.get("tier_reason", ""),
-            "copies": len(e.extra.get("copies") or [])}
+            "copies": len(copies), "text": (e.content or e.snippet or "").strip(),
+            "copy_sources": [{"domain": c["domain"], "tier": c["tier"]} for c in copies[:8]]}
 
 
-def verdict_system_prompt(policy: dict) -> str:
+def verdict_system_prompt(policy: dict, name: str = "verdict") -> str:
     """The (user-editable) verdict prompt with the (user-editable) source-weighting section filled in."""
-    prompt, section = get_prompt("verdict"), render_policy(policy)
+    prompt, section = get_prompt(name), render_policy(policy)
     if "{{SOURCE_POLICY}}" in prompt:
         return prompt.replace("{{SOURCE_POLICY}}", section)
     return prompt.rstrip() + "\n\n" + section + "\n"  # placeholder removed in a custom prompt: append

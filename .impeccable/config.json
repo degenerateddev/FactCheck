@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "side-tab",
+        "value": "*",
+        "files": [
+          "frontend/src/components/ClaimCard.tsx"
+        ],
+        "createdAt": "2026-12-20T16:10:24.680Z",
+        "reason": "user confirmed: keep coloured verdict border on claim cards"
+      }
+    ]
+  }
+}

@@ -2,7 +2,7 @@ import json
 
 from app.pipeline import check as check_mod
 from app.pipeline.check import Verdict, check_claim
-from app.pipeline.claims import chunk_lines, extract_claims
+from app.pipeline.claims import chunk_lines, extract_claims, format_lines
 from app.pipeline.transcribe import TranscriptSegment
 from app.search import SearchResult
 
@@ -12,12 +12,47 @@ def test_verdict_normalization():
     assert v.verdict == "mostly_false" and v.confidence == 0.8
 
 
-def test_chunk_lines_splits_with_overlap():
+def test_chunk_lines_shows_context_but_assigns_each_line_once():
     lines = [f"line {i} " + "x" * 100 for i in range(100)]
-    chunks = chunk_lines(lines, max_chars=2000)
-    assert len(chunks) > 1
-    assert all(len(c) < 2600 for c in chunks)
-    assert "line 99" in chunks[-1]
+    chunks = chunk_lines(lines, max_chars=2000, context_chars=500)
+    parts = [c.split("=== TRANSCRIPT PART ===\n")[1].split("\n\n=== CONTEXT AFTER")[0] for c in chunks]
+    assert "\n".join(parts).split("\n") == lines
+    assert all(len(c) < 3200 for c in chunks)
+    assert "CONTEXT BEFORE" not in chunks[0] and "CONTEXT AFTER" not in chunks[-1]
+    assert parts[0].split("\n")[-1] in chunks[1] and parts[1].split("\n")[0] in chunks[0]
+    assert len(chunk_lines(["y" * 9000], max_chars=2000)) == 1  # an oversized line still gets a chunk
+
+
+def test_review_rewrites_and_drops_claims(fake_llm):
+    replies, calls = fake_llm
+    replies.append(json.dumps({"claims": [
+        {"text": "20 Prozent arbeiten.", "stance": "guess", "speaker": "SPEAKER_07"},
+        {"text": "Es sind 9,5.", "context": "alt", "speaker": "A"},
+        {"text": "Unreviewed", "speaker": "A"}]}))
+    replies.append(json.dumps({"reviews": [
+        {"id": 1, "action": "drop"},
+        {"id": 2, "action": "rewrite", "text": "In Deutschland arbeiten 9,5 % der 70- bis 74-Jährigen.", "context": "neu"},
+        {"id": 99, "action": "drop"}]}))
+    claims = extract_claims([TranscriptSegment(0, 1, "20 Prozent. 9,5.", "A")], "fake/model")
+    assert [(c.text, c.context, c.speaker) for c in claims] == [
+        ("In Deutschland arbeiten 9,5 % der 70- bis 74-Jährigen.", "neu", "A"), ("Unreviewed", "", "A")]
+    assert "20 Prozent. 9,5." in calls[1][1]["content"] and '"stance": "guess"' in calls[1][1]["content"]
+
+
+def test_invented_speaker_labels_are_removed(fake_llm):
+    replies, _ = fake_llm
+    segs = [TranscriptSegment(0, 1, "Hallo")]
+    assert format_lines(segs) == ["[t=0.0] UNKNOWN: Hallo"]
+    replies += [json.dumps({"claims": [{"text": "X", "speaker": "SPEAKER_00"}]}), json.dumps({"reviews": []})]
+    assert extract_claims(segs, "fake/model")[0].speaker is None
+
+
+def test_check_sees_what_was_said(fake_llm, monkeypatch):
+    replies, calls = fake_llm
+    replies += [json.dumps({"queries": ["q"]}), json.dumps({"verdict": "false"})]
+    monkeypatch.setattr(check_mod, "gather_evidence", lambda *a, **k: [SearchResult(url="https://a.b", title="t")])
+    check_claim("X", "fake/model", said="Meaning: irony")
+    assert all("Meaning: irony" in c[1]["content"] for c in calls)
 
 
 def test_extract_claims_dedupes(fake_llm):
@@ -29,6 +64,7 @@ def test_extract_claims_dedupes(fake_llm):
          "quote": "...", "checkable": True, "category": "statistic"},
         {"text": "Das ist eine Schande.", "speaker": "SPEAKER_01", "checkable": False, "category": "other"},
     ]}))
+    replies.append(json.dumps({"reviews": []}))
     segs = [TranscriptSegment(3.0, 6.0, "Die Inflation lag 2023 bei 5,9 Prozent.", "SPEAKER_00")]
     claims = extract_claims(segs, "fake/model", title="Test", description="Caption text")
     assert len(claims) == 2
@@ -88,3 +124,73 @@ def test_claim_topics_normalized_and_fallback():
     # no topics from the model -> derived from the claim type
     assert ExtractedClaim(text="x", category="health").topics == ["science"]
     assert ExtractedClaim(text="x", category="quote").topics == []
+
+
+def _defend(fake_llm, monkeypatch, found, judge):
+    from app.pipeline import defense as defense_mod
+
+    replies, calls = fake_llm
+    replies += [json.dumps({"queries": ["q"]}),
+                json.dumps({"argument": "Gemeint war das Jahresmittel [2].", "sources": [{"id": 2, "quote": "Mittel 5,9"}]}),
+                json.dumps(judge)]
+    monkeypatch.setattr(defense_mod, "gather_evidence", lambda *a, **k: found)
+    original = [{"url": "https://destatis.de/dez", "title": "Dezember", "quote": "Dezember 3,7 %", "kind": "web",
+                 "credibility": "high", "text": "Seitentext: im Dezember 3,7 %, im Jahresmittel 5,9 %",
+                 "copy_sources": [{"domain": "copy.example", "tier": "unknown"}]},
+                {"url": "https://other.example", "title": "o", "quote": "", "kind": "web", "uncited": True}]
+    res = defense_mod.defend("false", "Im Dezember waren es 3,7 % [1].", original, "Inflation lag bei 5,9 %",
+                             "fake/model", said="Meaning: 2023")
+    return res, calls
+
+
+def test_defense_combines_evidence_and_rules(fake_llm, monkeypatch):
+    found = [SearchResult(url="https://destatis.de/dez", title="dup of original"),  # already known: skipped
+             SearchResult(url="https://destatis.de/jahr", title="Jahr", snippet="Jahresmittel 5,9 %",
+                          extra={"tier": "high", "tier_reason": "official"}),
+             SearchResult(url="https://blog.example", title="Blog", extra={"tier": "unknown"})]
+    res, calls = _defend(fake_llm, monkeypatch, found, {
+        "verdict": "mostly_true", "confidence": 0.8, "reasoning": "[1] misst Dezember, [2] das Jahr.",
+        "sources": [{"id": 1}, {"id": 2}]})
+    assert res["verdict"] == "mostly_true" and res["argument"].startswith("Gemeint")
+    assert [(s["url"], s.get("uncited", False), s["quote"]) for s in res["sources"]] == [
+        ("https://destatis.de/jahr", False, "Mittel 5,9"), ("https://blog.example", True, "")]
+    judge_msg = calls[2][1]["content"]
+    assert "[1] WEB | Dezember" in judge_msg and "[2] WEB | Jahr" in judge_msg and "https://other.example" not in judge_msg
+    assert 'CITED BY THE FACT-CHECK: "Dezember 3,7 %"' in judge_msg and "im Jahresmittel 5,9 %" in judge_msg
+    assert "ALSO PUBLISHED BY 1 OTHER SITE(S): copy.example" in judge_msg
+    assert "Gemeint war das Jahresmittel" in judge_msg and "ORIGINAL FACT-CHECK: False" in judge_msg
+    assert all("Meaning: 2023" in c[1]["content"] for c in calls)
+
+
+def test_defense_cannot_win_on_propaganda(fake_llm, monkeypatch):
+    found = [SearchResult(url="https://rt.com/x", title="RT", extra={"tier": "low", "tier_reason": "state media"})]
+    res, _ = _defend(fake_llm, monkeypatch, found, {"verdict": "true", "confidence": 0.9, "reasoning": "[2]",
+                                                    "sources": [{"id": 2}]})
+    assert res["verdict"] == "unverifiable"
+
+
+def test_check_saves_source_text_for_the_judge(fake_llm, monkeypatch):
+    replies, _ = fake_llm
+    replies += [json.dumps({"queries": ["q"]}), json.dumps({"verdict": "false", "sources": [{"id": 1}]})]
+    ev = [SearchResult(url="https://a.b", title="t", snippet="snip", content="full page"),
+          SearchResult(url="https://c.d", title="u", snippet="only snippet")]
+    monkeypatch.setattr(check_mod, "gather_evidence", lambda *a, **k: ev)
+    assert [s["text"] for s in check_claim("X", "fake/model")["sources"]] == ["full page", "only snippet"]
+
+
+def test_judge_reads_uncited_original_sources_and_current_ratings(fake_llm, monkeypatch):
+    from app import settings_store
+
+    settings_store.upsert_rule("flagged.example", "low", "flagged later")
+    try:
+        original = [{"url": "https://flagged.example/a", "title": "A", "quote": "q", "kind": "web", "credibility": "unknown",
+                     "text": "text A"},
+                    {"url": "https://missed.example/b", "title": "B", "quote": "", "kind": "web", "uncited": True,
+                     "text": "overlooked text"}]
+        from app.pipeline.defense import _original_evidence
+        from app.pipeline.check import format_evidence
+        out = format_evidence(_original_evidence(original))
+    finally:
+        settings_store.delete_rule("flagged.example")
+    assert "SOURCE RELIABILITY: LOW" in out.split("[2]")[0]  # re-rated with the current list
+    assert "not cited by it" in out and "overlooked text" in out

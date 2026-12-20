@@ -16,8 +16,10 @@ export interface Job {
   description: string | null;
   duration: number | null;
   language: string | null;
+  /** null while downloading, and for posts without a video */
   audio_path: string | null;
   extraction_model: string | null;
+  transcription_model: string | null;
   created_at: string;
   claim_count?: number;
 }
@@ -78,6 +80,14 @@ export interface SourceRule {
   created_at?: string;
 }
 
+/** A site that checks have used as evidence, with its current rating. */
+export interface UsedSource {
+  domain: string;
+  checks: number;
+  tier: Tier;
+  reason: string;
+}
+
 export interface Check {
   id: number;
   claim_id: number;
@@ -90,8 +100,31 @@ export interface Check {
   queries: string[];
   sources: Source[];
   error: string | null;
+  /** The speaker's lawyer and the judge's final ruling, if started */
+  defense: Defense | null;
   created_at: string;
 }
+
+export interface Defense {
+  status: "pending" | "running" | "done" | "error";
+  progress?: string;
+  model: string;
+  error?: string;
+  argument?: string;
+  queries?: string[];
+  /** Evidence the defense found itself */
+  sources?: Source[];
+  verdict?: VerdictValue;
+  confidence?: number;
+  reasoning?: string;
+}
+
+/** Verdicts the lawyer can contest. */
+export const DEFENSIBLE: VerdictValue[] = ["false", "mostly_false", "mixed"];
+
+/** The verdict that counts: the final ruling once a defense finished, else the check's own. */
+export const finalVerdict = (c: Check): VerdictValue | null =>
+  (c.defense?.status === "done" && c.defense.verdict) || c.verdict;
 
 export interface ChatMessage {
   id: number;
@@ -108,6 +141,8 @@ export interface Claim {
   speaker: string | null;
   timestamp: number | null;
   quote: string;
+  /** What was being discussed and what the speaker meant; empty for claims extracted before this existed */
+  context: string;
   checkable: boolean;
   category: string;
   topics: Topic[];
@@ -126,12 +161,12 @@ export const TOPIC_LABEL: Record<Topic, string> = {
   conspiracy: "Conspiracy",
 };
 export const TOPIC_STYLE: Record<Topic, string> = {
-  politics: "bg-blue-100 text-blue-800",
-  science: "bg-emerald-100 text-emerald-800",
-  economy: "bg-amber-100 text-amber-800",
-  culture_war: "bg-orange-100 text-orange-800",
-  feminism: "bg-fuchsia-100 text-fuchsia-800",
-  conspiracy: "bg-purple-100 text-purple-800",
+  politics: "bg-blue-400/15 text-blue-300",
+  science: "bg-emerald-400/15 text-emerald-300",
+  economy: "bg-amber-400/15 text-amber-300",
+  culture_war: "bg-orange-400/15 text-orange-300",
+  feminism: "bg-fuchsia-400/15 text-fuchsia-300",
+  conspiracy: "bg-purple-400/15 text-purple-300",
 };
 
 export interface JobDetail {
@@ -153,6 +188,8 @@ export interface ProvidersResponse {
   providers: Provider[];
   default: string;
   extraction: string;
+  transcription: string;
+  transcription_models: string[];
 }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
@@ -164,7 +201,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     let msg = `${r.status} ${r.statusText}`;
     try {
       const body = await r.json();
-      if (body.detail) msg = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
+      if (body.detail) msg = typeof body.detail === "string" ? body.detail : (body.detail[0]?.msg ?? JSON.stringify(body.detail));
     } catch {
       /* ignore */
     }
@@ -178,14 +215,22 @@ export const api = {
   getJob: (id: number) => req<JobDetail>(`/jobs/${id}`),
   createJob: (url: string, extraction_model?: string) =>
     req<Job>("/jobs", { method: "POST", body: JSON.stringify({ url, extraction_model }) }),
+  uploadRecording: (audio: Blob, title: string, extraction_model?: string) =>
+    req<Job>(`/recordings?${new URLSearchParams({ title, ...(extraction_model && { extraction_model }) })}`, {
+      method: "POST",
+      headers: { "Content-Type": audio.type },
+      body: audio,
+    }),
   deleteJob: (id: number) => req(`/jobs/${id}`, { method: "DELETE" }),
   retryJob: (id: number) => req(`/jobs/${id}/retry`, { method: "POST" }),
-  reextract: (id: number, model?: string) =>
-    req(`/jobs/${id}/reextract`, { method: "POST", body: JSON.stringify({ model }) }),
+  redoStep: (id: number, step: Exclude<Job["step"], "">, models: { transcription_model?: string; extraction_model?: string }) =>
+    req(`/jobs/${id}/redo`, { method: "POST", body: JSON.stringify({ step, ...models }) }),
   patchClaim: (id: number, patch: Partial<Pick<Claim, "text" | "hidden" | "checkable" | "topics">>) =>
     req<Claim>(`/claims/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
   checkClaim: (id: number, model?: string) =>
     req<Check>(`/claims/${id}/check`, { method: "POST", body: JSON.stringify({ model }) }),
+  defendCheck: (id: number, model?: string) =>
+    req<Check>(`/checks/${id}/defend`, { method: "POST", body: JSON.stringify({ model }) }),
   deleteCheck: (id: number) => req(`/checks/${id}`, { method: "DELETE" }),
   getChat: (checkId: number) => req<ChatMessage[]>(`/checks/${checkId}/chat`),
   sendChat: (checkId: number, message: string) =>
@@ -200,7 +245,7 @@ export const api = {
   saveSourcePolicy: (p: SourcePolicy) =>
     req<SourcePolicyResponse>("/settings/source-policy", { method: "PUT", body: JSON.stringify(p) }),
   resetSourcePolicy: () => req<SourcePolicyResponse>("/settings/source-policy", { method: "DELETE" }),
-  sources: () => req<{ user: SourceRule[]; builtin: SourceRule[] }>("/sources"),
+  sources: () => req<{ user: SourceRule[]; builtin: SourceRule[]; used: UsedSource[] }>("/sources"),
   addSource: (domain: string, tier: Tier, reason = "") =>
     req<SourceRule>("/sources", { method: "POST", body: JSON.stringify({ domain, tier, reason }) }),
   deleteSource: (domain: string) => req(`/sources/${encodeURIComponent(domain)}`, { method: "DELETE" }),

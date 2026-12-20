@@ -17,7 +17,8 @@ export default function ModelSelect({
     <select
       value={value}
       onChange={(e) => onChange(e.target.value)}
-      className={`rounded-md border border-slate-300 bg-white px-2 py-1.5 text-sm ${className}`}
+      aria-label="Model"
+      className={`field min-w-0 ${className}`}
     >
       {!known && value && <option value={value}>{value}</option>}
       {opts.map((o) => (

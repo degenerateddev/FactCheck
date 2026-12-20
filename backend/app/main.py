@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import logging
+import re
 import shutil
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -21,8 +23,10 @@ from .llm import LLMError, list_providers, resolve
 from .models import ChatMessage, Check, Claim, Job, Segment
 from .pipeline import chat as check_chat
 from .pipeline.claims import normalize_topics
-from .pipeline.download import detect_platform, ffmpeg_location
-from .worker import worker
+from .pipeline.defense import DEFENSIBLE
+from .pipeline.download import RECORDING_FILE, cached_download, detect_platform, ffmpeg_location
+from .pipeline.transcribe import WHISPER_MODELS
+from .worker import clear_checkpoints, worker
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -45,8 +49,19 @@ class JobCreate(BaseModel):
     extraction_model: Optional[str] = None
 
 
-class ReextractRequest(BaseModel):
-    model: Optional[str] = None
+class RedoRequest(BaseModel):
+    step: Literal["download", "transcribe", "extract"]
+    transcription_model: Optional[str] = None
+    extraction_model: Optional[str] = None
+
+    @field_validator("transcription_model")
+    @classmethod
+    def _known_whisper_model(cls, v):
+        v = (v or "").strip()
+        if v and v not in WHISPER_MODELS and not re.fullmatch(r"[\w-][\w.-]*/[\w-][\w.-]*", v):
+            raise ValueError(f"Unknown Whisper model '{v}'. Use one of {', '.join(WHISPER_MODELS)} or a "
+                             "Hugging Face repo (owner/name) in faster-whisper format.")
+        return v or None
 
 
 class CheckRequest(BaseModel):
@@ -74,7 +89,7 @@ class ClaimPatch(BaseModel):
 def create_job(body: JobCreate):
     platform = detect_platform(body.url)
     if not platform:
-        raise HTTPException(400, "Unsupported URL. Supported: YouTube, TikTok, Instagram, X/Twitter.")
+        raise HTTPException(400, "Unsupported URL. Supported: YouTube, TikTok, Instagram, X/Twitter, Facebook.")
     if body.extraction_model:
         _validate_model(body.extraction_model)
     with session() as s:
@@ -82,6 +97,37 @@ def create_job(body: JobCreate):
         s.add(job)
         s.commit()
         s.refresh(job)
+    worker.submit_job(job.id)
+    return job
+
+
+@app.post("/api/recordings")
+async def create_recording(request: Request, title: str = "Recording", extraction_model: Optional[str] = None):
+    """The request body is the audio file itself, written to disk as it arrives."""
+    # Also keeps other websites out: browsers only send an audio content type cross-site after a CORS preflight
+    if not request.headers.get("content-type", "").startswith("audio/"):
+        raise HTTPException(415, "Expected an audio recording")
+    if extraction_model:
+        _validate_model(extraction_model)
+    jobs_dir = Path(get_config()["data_dir"]) / "jobs"
+    tmp = jobs_dir / f"upload-{uuid.uuid4().hex}"
+    tmp.mkdir(parents=True)
+    try:
+        with open(tmp / RECORDING_FILE, "wb") as f:
+            async for chunk in request.stream():
+                f.write(chunk)
+        if not (tmp / RECORDING_FILE).stat().st_size:
+            raise HTTPException(400, "The recording is empty")
+        with session() as s:
+            job = Job(url="", platform="recording", title=title.strip()[:200] or "Recording", extraction_model=extraction_model)
+            s.add(job)
+            s.flush()  # assigns the id; the job only becomes visible once its file is in place
+            shutil.rmtree(jobs_dir / str(job.id), ignore_errors=True)  # SQLite reuses ids of deleted jobs
+            tmp.rename(jobs_dir / str(job.id))
+            s.commit()
+            s.refresh(job)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     worker.submit_job(job.id)
     return job
 
@@ -108,12 +154,22 @@ def get_job(job_id: int):
         checks = s.exec(select(Check).where(Check.claim_id.in_(claim_ids)).order_by(Check.created_at.desc())).all() if claim_ids else []
     by_claim: dict[int, list] = {}
     for chk in checks:
-        by_claim.setdefault(chk.claim_id, []).append(chk.model_dump())
+        by_claim.setdefault(chk.claim_id, []).append(_slim(chk.model_dump()))
     return {
         "job": job.model_dump(),
         "segments": [x.model_dump() for x in segments],
         "claims": [{**c.model_dump(), "checks": by_claim.get(c.id, [])} for c in claims],
     }
+
+
+def _slim(chk: dict) -> dict:
+    """Drop the saved source texts (for the defense judge) from what the page polls every 2 seconds."""
+    def strip(sources):
+        return [{k: v for k, v in x.items() if k != "text"} for x in sources or []]
+    chk["sources"] = strip(chk["sources"])
+    if chk.get("defense"):
+        chk["defense"] = {**chk["defense"], "sources": strip(chk["defense"].get("sources"))}
+    return chk
 
 
 @app.delete("/api/jobs/{job_id}")
@@ -164,23 +220,33 @@ def retry_job(job_id: int):
     return {"ok": True}
 
 
-@app.post("/api/jobs/{job_id}/reextract")
-def reextract(job_id: int, body: ReextractRequest):
-    if body.model:
-        _validate_model(body.model)
+@app.post("/api/jobs/{job_id}/redo")
+def redo_step(job_id: int, body: RedoRequest):
+    """Run one step again from scratch, optionally with other models. The steps after it depend on its
+    output, so they run again too. Old results are only replaced once the new ones are ready."""
+    if body.extraction_model:
+        _validate_model(body.extraction_model)
     with session() as s:
         job = s.get(Job, job_id)
         if not job:
             raise HTTPException(404, "Job not found")
         if job.status not in ("done", "error"):
             raise HTTPException(409, "Job is still running")
-        if job.step not in ("transcribe", "extract"):
-            raise HTTPException(400, "No transcript yet - use Retry instead")
-        if body.model:
-            job.extraction_model = body.model
-        if job.status == "error":
-            job.error = None  # a finished job keeps its transcription warnings
-        job.step, job.status, job.progress = "transcribe", "queued", "Queued"
+        out_dir = Path(get_config()["data_dir"]) / "jobs" / str(job_id)
+        if body.step == "transcribe" and not (job.audio_path and Path(job.audio_path).is_file()) and not cached_download(out_dir):
+            raise HTTPException(400, "No audio or post saved - redo the download instead")
+        if body.step == "extract" and job.step not in ("transcribe", "extract") and not s.exec(
+                select(Segment).where(Segment.job_id == job_id)).first():
+            raise HTTPException(400, "No transcript yet - redo the transcription instead")
+        if body.extraction_model:
+            job.extraction_model = body.extraction_model
+        if body.transcription_model:
+            job.transcription_model = body.transcription_model
+        if job.status == "error" or body.step != "extract":
+            job.error = None  # re-extracting a finished job keeps its transcription warnings
+        job.step = {"download": "", "transcribe": "download", "extract": "transcribe"}[body.step]
+        job.status, job.progress, job.step_progress = "queued", "Queued", None
+        clear_checkpoints(job_id, body.step)
         s.add(job)
         s.commit()
     worker.submit_job(job_id)
@@ -214,6 +280,27 @@ def start_check(claim_id: int, body: CheckRequest):
         s.commit()
         s.refresh(chk)
     worker.submit_check(chk.id)
+    return chk
+
+
+@app.post("/api/checks/{check_id}/defend")
+def start_defense(check_id: int, body: CheckRequest):
+    """Let the speaker's lawyer argue against a false/mixed verdict; a judge then gives the final verdict."""
+    model = body.model or get_config()["llm"]["default"]
+    _validate_model(model)
+    with session() as s:
+        chk = s.get(Check, check_id)
+        if not chk:
+            raise HTTPException(404, "Check not found")
+        if chk.status != "done" or chk.verdict not in DEFENSIBLE:
+            raise HTTPException(409, "Only finished checks rated false, mostly false or mixed can be defended")
+        if (chk.defense or {}).get("status") in ("pending", "running"):
+            raise HTTPException(409, "A defense is already running")
+        chk.defense = {"status": "pending", "model": model, "progress": "Queued"}
+        s.add(chk)
+        s.commit()
+        s.refresh(chk)
+    worker.submit_defense(check_id)
     return chk
 
 
@@ -308,7 +395,8 @@ def providers():
             reason = "" if ok else f"{name} server not reachable (is it running?) or no models installed"
         out.append({"name": name, "type": p.cfg.get("type", "openai"), "available": ok, "reason": reason,
                     "models": models, "installed": installed})
-    return {"providers": out, "default": cfg["llm"]["default"], "extraction": cfg["llm"]["extraction"]}
+    return {"providers": out, "default": cfg["llm"]["default"], "extraction": cfg["llm"]["extraction"],
+            "transcription": cfg["transcription"]["model"], "transcription_models": WHISPER_MODELS}
 
 
 # ---------- editable settings: prompts, source policy, source list ----------
@@ -370,7 +458,8 @@ def reset_source_policy():
 def list_sources():
     from .search.credibility import builtin_rules
 
-    return {"user": settings_store.list_user_rules(), "builtin": builtin_rules()}
+    return {"user": settings_store.list_user_rules(), "builtin": builtin_rules(),
+            "used": settings_store.list_used_sources()}
 
 
 @app.post("/api/sources")

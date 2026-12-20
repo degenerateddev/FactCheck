@@ -10,6 +10,11 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
+# Model names faster-whisper knows; any Hugging Face repo in faster-whisper (CTranslate2) format works too.
+WHISPER_MODELS = ("large-v3-turbo", "large-v3", "large-v2", "large-v1", "medium", "small", "base", "tiny",
+                  "distil-large-v3.5", "distil-large-v3", "distil-large-v2", "medium.en", "small.en", "base.en",
+                  "tiny.en", "distil-medium.en", "distil-small.en")
+
 
 @dataclass
 class TranscriptSegment:
@@ -21,7 +26,7 @@ class TranscriptSegment:
 
 @dataclass
 class Transcript:
-    language: str
+    language: str | None
     segments: list[TranscriptSegment]
     warnings: list[str] = field(default_factory=list)
 

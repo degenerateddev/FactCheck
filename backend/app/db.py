@@ -24,7 +24,9 @@ def get_engine():
 
 # Columns added after the first release: (table, column, SQL type). create_all() never alters existing tables.
 _ADDED_COLUMNS = [("job", "step", "VARCHAR NOT NULL DEFAULT ''"), ("job", "step_progress", "FLOAT"),
-                  ("claim", "topics", "JSON NOT NULL DEFAULT '[]'")]
+                  ("job", "transcription_model", "VARCHAR"),
+                  ("claim", "topics", "JSON NOT NULL DEFAULT '[]'"), ("claim", "context", "VARCHAR NOT NULL DEFAULT ''"),
+                  ("check", "defense", "JSON")]
 
 
 def _migrate(engine):
@@ -32,7 +34,7 @@ def _migrate(engine):
     with engine.begin() as conn:
         for table, col, sql_type in _ADDED_COLUMNS:
             if col not in {c["name"] for c in insp.get_columns(table)}:
-                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {sql_type}"))
+                conn.execute(text(f'ALTER TABLE "{table}" ADD COLUMN {col} {sql_type}'))
                 if (table, col) == ("job", "step"):  # infer progress of jobs created before step tracking
                     conn.execute(text("UPDATE job SET step = 'download' WHERE audio_path IS NOT NULL"))
                     conn.execute(text("UPDATE job SET step = 'transcribe' WHERE id IN (SELECT job_id FROM segment)"))

@@ -1,6 +1,6 @@
 # FactCheck
 
-FactCheck is a local web app for fact-checking social media videos. Paste a **TikTok, Instagram, X/Twitter or YouTube** link and it:
+FactCheck is a local web app for fact-checking social media videos, written or image posts, and recorded conversations. Paste a **TikTok, Instagram, X/Twitter, YouTube or Facebook** link, or record a call, and it:
 
 1. downloads the audio (yt-dlp, then ffmpeg converts it to 16 kHz mono WAV),
 2. transcribes it **locally** with speaker labels (WhisperX `large-v3-turbo` with pyannote diarization, on the GPU),
@@ -16,12 +16,16 @@ FactCheck is a local web app for fact-checking social media videos. Paste a **Ti
 
 ```
 backend/   FastAPI + SQLite (data/factcheck.db) + worker threads
-  app/pipeline/  download.py · transcribe.py · claims.py · check.py
+  app/pipeline/  download.py · post.py · transcribe.py · claims.py · check.py
   app/llm/       lmstudio.py · openai_compat.py (Groq, Gemini, OpenRouter, Mistral, Cerebras, …) · ollama.py
   app/search/    searxng.py · tavily.py · factcheck_api.py · fetch.py
   app/prompts/   extract_claims.md · search_queries.md · verdict.md   ← tune these
 frontend/  React + Vite + Tailwind
 ```
+
+**Posts without a video** (text, images, carousels) skip steps 1 and 2: the app saves the post's text and images, and the model set as `llm.vision` in `config.yaml` writes down what the images say. It must be a model that accepts images (default: LM Studio `qwen/qwen3-vl-8b`). If an image can't be read, the job still finishes with the text and shows a warning. A carousel that mixes images and videos may be read as images only.
+
+**Recording a conversation:** click **Record** in the header and choose microphone, computer audio (the other side of a call) or both. For computer audio, the browser asks what to share: pick your entire screen and turn on system audio. This needs Chrome or Edge on Windows; only the sound is recorded. **Check so far** sends what was said until now and keeps recording, so you can check claims during the call. Until you send it, a recording exists only in the browser tab. In many countries, including Germany, recording a conversation without everyone's consent is illegal.
 
 ## Quick start with Docker (recommended)
 
@@ -75,7 +79,7 @@ cd frontend
 npm install
 ```
 
-**Speaker diarization** needs a Hugging Face token (`HF_TOKEN` in `.env` or the environment). You also have to accept the terms of [pyannote/speaker-diarization-community-1](https://huggingface.co/pyannote/speaker-diarization-community-1) once on the website. Without the token you still get a transcript, just without speaker labels.
+**Speaker diarization** needs a Hugging Face token (`HF_TOKEN` in `.env`; with Docker, a Windows environment variable is ignored). You also have to accept the terms of [pyannote/speaker-diarization-community-1](https://huggingface.co/pyannote/speaker-diarization-community-1) once on the website. Without the token you still get a transcript, just without speaker labels.
 
 **Instagram / TikTok** often need a logged-in session. Set `download.cookies_from_browser: firefox` in `config.yaml`, or point `cookies_file` to an exported `cookies.txt`. Chrome's cookie encryption blocks external readers, which is why Firefox is recommended. Keep yt-dlp updated (`uv lock --upgrade-package yt-dlp`) because the platform extractors break regularly.
 

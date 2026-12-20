@@ -1,25 +1,81 @@
 import { useState } from "react";
-import { api, fmtTime, TOPIC_LABEL, TOPIC_STYLE, TOPICS, type Check, type Claim, type Source, type Tier, type Topic } from "../api";
+import { api, DEFENSIBLE, finalVerdict, fmtTime, TOPIC_LABEL, TOPIC_STYLE, TOPICS, type Check, type Claim, type Defense, type Source, type Tier, type Topic } from "../api";
 import { TIER_STYLE } from "./CheckSettings";
 import { useProviders } from "../hooks";
 import CheckChat from "./CheckChat";
-import ModelSelect from "./ModelSelect";
 import VerdictBadge, { VERDICT_ACCENT } from "./VerdictBadge";
+
+function SourceList({ sources }: { sources: Source[] }) {
+  if (!sources.length) return null;
+  return (
+    <ol className="space-y-2.5 text-sm">
+      {sources.map((s, i) => (
+        <li key={i} className="flex gap-2">
+          <span className={`mt-0.5 shrink-0 self-start rounded px-1 text-[11px] font-semibold uppercase ${s.kind === "factcheck" ? "bg-violet-400/15 text-violet-300" : "bg-sky-400/15 text-sky-300"}`}>
+            {s.kind === "factcheck" ? "fact-check" : "web"}
+          </span>
+          <div className="min-w-0">
+            <a href={s.url} target="_blank" rel="noreferrer" className="break-words font-medium text-sky-300 hover:underline">
+              {s.title || s.url}
+            </a>
+            {s.rating && <span className="ml-1 text-xs text-violet-300">({s.publisher}: {s.rating})</span>}
+            <CredBadge s={s} />
+            {s.quote && <p className="text-xs text-muted">“{s.quote}”</p>}
+          </div>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+/** The speaker's lawyer and the judge's final ruling. */
+function DefenseResult({ defense, original }: { defense: Defense; original: Check["verdict"] }) {
+  if (defense.status === "pending" || defense.status === "running") {
+    return (
+      <div className="flex items-center gap-2 text-sm text-muted">
+        <span className="h-3 w-3 animate-spin rounded-full border-2 border-line border-t-ink" />
+        Defense ({defense.model}): {defense.progress || "Waiting"}…
+      </div>
+    );
+  }
+  if (defense.status === "error") {
+    return (
+      <div className="rounded-md bg-red-400/10 p-2 text-sm text-red-300">
+        <span className="font-medium">Defense ({defense.model}) failed:</span> {defense.error}
+      </div>
+    );
+  }
+  const sources = defense.sources ?? [];
+  return (
+    <div className="space-y-3 rounded-lg bg-raised/50 p-3 ring-1 ring-line">
+      <h4 className="text-sm font-semibold">Defense <span className="font-normal text-muted">· the speaker's lawyer, {defense.model}</span></h4>
+      <p className="max-w-[75ch] whitespace-pre-line text-sm leading-relaxed text-ink">{defense.argument}</p>
+      <SourceList sources={sources.filter((s) => !s.uncited)} />
+      <div className="flex flex-wrap items-center gap-2 border-t border-line pt-3">
+        <span className="text-sm font-semibold">Final verdict</span>
+        {original && <VerdictBadge verdict={original} />}
+        <span aria-label="becomes" className="text-muted">→</span>
+        {defense.verdict && <VerdictBadge verdict={defense.verdict} confidence={defense.confidence} />}
+      </div>
+      <p className="max-w-[75ch] whitespace-pre-line text-sm leading-relaxed text-ink">{defense.reasoning}</p>
+    </div>
+  );
+}
 
 function CheckResult({ check, onDelete }: { check: Check; onDelete: () => void }) {
   const [showAll, setShowAll] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
   if (check.status === "pending" || check.status === "running") {
     return (
-      <div className="flex items-center gap-2 text-sm text-slate-500">
-        <span className="h-3 w-3 animate-spin rounded-full border-2 border-slate-300 border-t-slate-600" />
+      <div className="flex items-center gap-2 text-sm text-muted">
+        <span className="h-3 w-3 animate-spin rounded-full border-2 border-line border-t-ink" />
         {check.model}: {check.progress || "Waiting"}…
       </div>
     );
   }
   if (check.status === "error") {
     return (
-      <div className="rounded-md bg-red-50 p-2 text-sm text-red-700">
+      <div className="rounded-md bg-red-400/10 p-2 text-sm text-red-300">
         <span className="font-medium">{check.model} failed:</span> {check.error}
         <button onClick={onDelete} className="ml-2 underline">dismiss</button>
       </div>
@@ -28,39 +84,21 @@ function CheckResult({ check, onDelete }: { check: Check; onDelete: () => void }
   const cited = check.sources.filter((s) => !s.uncited);
   const uncited = check.sources.filter((s) => s.uncited);
   return (
-    <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+    <div className="space-y-3 border-t border-line pt-4">
       <div className="flex flex-wrap items-center gap-2">
         {check.verdict && <VerdictBadge verdict={check.verdict} confidence={check.confidence} />}
-        <span className="text-xs text-slate-500">{check.model}</span>
-        <button onClick={onDelete} className="ml-auto text-xs text-slate-400 hover:text-red-600">remove</button>
+        <span className="text-xs text-muted">{check.model}</span>
+        <button onClick={onDelete} className="ml-auto text-xs text-faint hover:text-red-300">Remove check</button>
       </div>
-      <p className="whitespace-pre-line text-sm text-slate-700">{check.reasoning}</p>
-      {cited.length > 0 && (
-        <ol className="space-y-1 text-sm">
-          {cited.map((s, i) => (
-            <li key={i} className="flex gap-2">
-              <span className={`mt-0.5 shrink-0 rounded px-1 text-[10px] font-semibold uppercase ${s.kind === "factcheck" ? "bg-violet-100 text-violet-700" : "bg-sky-100 text-sky-700"}`}>
-                {s.kind === "factcheck" ? "fact-check" : "web"}
-              </span>
-              <div className="min-w-0">
-                <a href={s.url} target="_blank" rel="noreferrer" className="break-words font-medium text-sky-700 hover:underline">
-                  {s.title || s.url}
-                </a>
-                {s.rating && <span className="ml-1 text-xs text-violet-700">({s.publisher}: {s.rating})</span>}
-                <CredBadge s={s} />
-                {s.quote && <p className="text-xs text-slate-500">“{s.quote}”</p>}
-              </div>
-            </li>
-          ))}
-        </ol>
-      )}
+      <p className="max-w-[75ch] whitespace-pre-line text-sm leading-relaxed text-ink">{check.reasoning}</p>
+      <SourceList sources={cited} />
       {(uncited.length > 0 || check.queries.length > 0) && (
-        <button onClick={() => setShowAll(!showAll)} className="text-xs text-slate-500 underline">
-          {showAll ? "hide" : "show"} search queries & {uncited.length} other retrieved sources
+        <button onClick={() => setShowAll(!showAll)} className="mr-3 cursor-pointer text-xs text-muted underline hover:text-ink">
+          {showAll ? "Hide" : "Show"} search queries & {uncited.length} other retrieved sources
         </button>
       )}
       {showAll && (
-        <div className="space-y-1 text-xs text-slate-500">
+        <div className="space-y-1 text-xs text-muted">
           <div>Queries: {check.queries.map((q) => `“${q}”`).join(", ")}</div>
           <ul className="list-disc pl-4">
             {uncited.map((s, i) => (
@@ -72,11 +110,12 @@ function CheckResult({ check, onDelete }: { check: Check; onDelete: () => void }
           </ul>
         </div>
       )}
+      {check.defense && <DefenseResult defense={check.defense} original={check.verdict} />}
       <button
         onClick={() => setChatOpen(!chatOpen)}
-        className="text-xs font-medium text-sky-700 hover:underline"
+        className="btn btn-ghost"
       >
-        {chatOpen ? "hide chat" : "Discuss this check"}
+        {chatOpen ? "Hide chat" : "Discuss this check"}
       </button>
       {chatOpen && <CheckChat checkId={check.id} model={check.model} />}
     </div>
@@ -93,22 +132,35 @@ export default function ClaimCard({
   claim: Claim;
   speakerColor: (s: string | null) => string;
   onChange: () => void;
-  onSeek: (t: number) => void;
+  /** Missing for posts, which have no timeline */
+  onSeek?: (t: number) => void;
   /** Scroll the transcript to where this claim was made. */
   onLocate?: () => void;
 }) {
-  const { checkModel, setCheckModel } = useProviders();
+  const { checkModel } = useProviders();
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState(claim.text);
   const [topics, setTopics] = useState<Topic[]>(claim.topics ?? []);
   const [err, setErr] = useState<string | null>(null);
   const running = claim.checks.some((c) => c.status === "pending" || c.status === "running");
-  const verdict = claim.checks.find((c) => c.status === "done")?.verdict;
+  const latest = claim.checks.find((c) => c.status === "done");
+  const verdict = latest && finalVerdict(latest);
+  const defending = latest?.defense?.status === "pending" || latest?.defense?.status === "running";
 
   const run = async () => {
     setErr(null);
     try {
       await api.checkClaim(claim.id, checkModel);
+      onChange();
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  };
+  const defend = async () => {
+    if (!latest) return;
+    setErr(null);
+    try {
+      await api.defendCheck(latest.id, checkModel);
       onChange();
     } catch (e) {
       setErr((e as Error).message);
@@ -122,43 +174,18 @@ export default function ClaimCard({
 
   return (
     <div
-      className={`card border-l-4 p-4 transition hover:shadow-md ${claim.hidden ? "opacity-50" : ""} ${
+      className={`card border-l-4 p-4 sm:p-5 ${claim.hidden ? "opacity-50" : ""} ${
         !claim.checkable ? "border-dashed" : ""
-      } ${verdict ? VERDICT_ACCENT[verdict] : "border-l-slate-200"}`}
+      } ${verdict ? VERDICT_ACCENT[verdict] : "border-l-line"}`}
     >
-      <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
-        {claim.speaker && (
-          <span className={`rounded px-1.5 py-0.5 font-semibold ${speakerColor(claim.speaker)}`}>{claim.speaker}</span>
-        )}
-        {claim.timestamp != null && (
-          <button onClick={() => onSeek(claim.timestamp!)} className="font-mono text-slate-500 hover:text-sky-700">
-            {fmtTime(claim.timestamp)}
-          </button>
-        )}
-        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">{claim.category}</span>
-        {!editing &&
-          (claim.topics ?? []).map((t) => (
-            <span key={t} className={`rounded px-1.5 py-0.5 font-medium ${TOPIC_STYLE[t] ?? "bg-slate-100 text-slate-600"}`}>
-              {TOPIC_LABEL[t] ?? t}
-            </span>
-          ))}
-        {!claim.checkable && <span className="rounded bg-slate-100 px-1.5 py-0.5 italic text-slate-500">opinion / not checkable</span>}
-        <div className="ml-auto flex gap-2 text-slate-400">
-          <button className="hover:text-slate-700" onClick={() => { if (!editing) { setText(claim.text); setTopics(claim.topics ?? []); } setEditing(!editing); }}>edit</button>
-          <button className="hover:text-slate-700" onClick={() => api.patchClaim(claim.id, { hidden: !claim.hidden }).then(onChange)}>
-            {claim.hidden ? "unhide" : "hide"}
-          </button>
-        </div>
-      </div>
-
       {editing ? (
         <div className="mb-2 space-y-2">
           <div className="flex gap-2">
-            <textarea value={text} onChange={(e) => setText(e.target.value)} className="flex-1 rounded border border-slate-300 p-2 text-sm" rows={2} />
-            <button onClick={save} className="self-start rounded bg-slate-900 px-3 py-1.5 text-sm text-white">Save</button>
+            <textarea value={text} onChange={(e) => setText(e.target.value)} aria-label="Claim text" className="field flex-1" rows={3} />
+            <button onClick={save} className="btn btn-primary self-start">Save</button>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
-            <span className="text-slate-500">Topics:</span>
+            <span className="text-muted">Topics:</span>
             {TOPICS.map((t) => {
               const on = topics.includes(t);
               return (
@@ -166,7 +193,7 @@ export default function ClaimCard({
                   key={t}
                   type="button"
                   onClick={() => setTopics(on ? topics.filter((x) => x !== t) : [...topics, t])}
-                  className={`rounded px-1.5 py-0.5 font-medium transition ${on ? TOPIC_STYLE[t] : "bg-white text-slate-400 ring-1 ring-slate-200 hover:text-slate-600"}`}
+                  className={`rounded px-1.5 py-0.5 font-medium transition ${on ? TOPIC_STYLE[t] : "text-faint ring-1 ring-line hover:text-ink"}`}
                 >
                   {TOPIC_LABEL[t]}
                 </button>
@@ -179,25 +206,61 @@ export default function ClaimCard({
           type="button"
           onClick={onLocate}
           title="Show in transcript"
-          className="block w-full cursor-pointer text-left font-medium leading-snug decoration-slate-300 underline-offset-4 hover:text-sky-800 hover:underline"
+          className="block w-full cursor-pointer text-left text-base font-medium leading-relaxed decoration-faint underline-offset-4 hover:underline"
         >
           {claim.text}
         </button>
       )}
+      {claim.context && <p className="mt-1.5 max-w-[75ch] text-sm leading-relaxed text-muted">{claim.context}</p>}
       {claim.quote && claim.quote !== claim.text && (
-        <p className="mt-1 text-sm italic text-slate-500">“{claim.quote}”</p>
+        <p className="mt-1.5 max-w-[75ch] text-sm italic text-faint">“{claim.quote}”</p>
       )}
 
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        <ModelSelect value={checkModel} onChange={setCheckModel} className="max-w-xs" />
+      <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+        {claim.speaker && (
+          <span className={`rounded px-1.5 py-0.5 font-semibold ${speakerColor(claim.speaker)}`}>{claim.speaker}</span>
+        )}
+        {onSeek && claim.timestamp != null && (
+          <button onClick={() => onSeek(claim.timestamp!)} className="font-mono text-muted hover:text-sky-300">
+            {fmtTime(claim.timestamp)}
+          </button>
+        )}
+        <span className="rounded bg-raised px-1.5 py-0.5 text-muted">{claim.category}</span>
+        {!editing &&
+          (claim.topics ?? []).map((t) => (
+            <span key={t} className={`rounded px-1.5 py-0.5 font-medium ${TOPIC_STYLE[t] ?? "bg-raised text-muted"}`}>
+              {TOPIC_LABEL[t] ?? t}
+            </span>
+          ))}
+        {!claim.checkable && <span className="rounded bg-raised px-1.5 py-0.5 italic text-muted">opinion / not checkable</span>}
+      </div>
+
+      <div className="mt-4 flex flex-wrap items-center gap-2">
         <button
           onClick={run}
           disabled={running}
-          className="rounded-lg bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white shadow-sm shadow-emerald-600/20 hover:bg-emerald-700 disabled:opacity-50"
+          title={`Check with ${checkModel}`}
+          className={`btn ${claim.checks.length ? "btn-ghost" : "btn-primary"}`}
         >
-          {claim.checks.length ? "Check again" : "Check claim"}
+          {running ? "Checking…" : claim.checks.length ? "Check again" : "Check claim"}
         </button>
-        {err && <span className="text-sm text-red-600">{err}</span>}
+        {latest?.verdict && DEFENSIBLE.includes(latest.verdict) && (
+          <button
+            onClick={defend}
+            disabled={defending || running}
+            title={`A lawyer (${checkModel}) argues for the speaker with its own search; a judge then weighs the check against the defense`}
+            className="btn btn-ghost"
+          >
+            {defending ? "Defending…" : latest.defense ? "Defend again" : "Defend claim"}
+          </button>
+        )}
+        <button className="btn btn-quiet" onClick={() => { if (!editing) { setText(claim.text); setTopics(claim.topics ?? []); } setEditing(!editing); }}>
+          {editing ? "Cancel" : "Edit"}
+        </button>
+        <button className="btn btn-quiet" onClick={() => api.patchClaim(claim.id, { hidden: !claim.hidden }).then(onChange)}>
+          {claim.hidden ? "Unhide" : "Hide"}
+        </button>
+        {err && <span role="alert" className="text-sm text-red-300">{err}</span>}
       </div>
 
       {claim.checks.length > 0 && (
@@ -242,23 +305,23 @@ function CredBadge({ s }: { s: Source }) {
   return (
     <span className="ml-1 inline-flex flex-wrap items-center gap-1 align-middle">
       {(tier !== "unknown" || s.copies) ? (
-        <span title={s.credibility_reason} className={`rounded px-1 text-[10px] font-semibold uppercase ${TIER_STYLE[tier]}`}>
+        <span title={s.credibility_reason} className={`rounded px-1 text-[11px] font-semibold uppercase ${TIER_STYLE[tier]}`}>
           {tier === "low" ? "propaganda / unreliable" : tier === "high" ? "trusted" : "unrated"}
           {s.copies ? ` · +${s.copies} copies` : ""}
         </span>
       ) : null}
       {flagged ? (
-        <span className="text-[10px] text-slate-400">saved, applies to the next check</span>
+        <span className="text-[11px] text-faint">saved, applies to the next check</span>
       ) : open ? (
         <>
-          {tier !== "low" && <button onClick={() => flag("low")} className="rounded bg-red-50 px-1 text-[10px] font-medium text-red-700 hover:bg-red-100">flag {domain} as propaganda</button>}
-          {tier !== "high" && <button onClick={() => flag("high")} className="rounded bg-emerald-50 px-1 text-[10px] font-medium text-emerald-700 hover:bg-emerald-100">mark trusted</button>}
-          <button onClick={() => setOpen(false)} className="text-[10px] text-slate-400">cancel</button>
+          {tier !== "low" && <button onClick={() => flag("low")} className="rounded bg-red-400/10 px-1 text-[11px] font-medium text-red-300 hover:bg-red-400/15">flag {domain} as propaganda</button>}
+          {tier !== "high" && <button onClick={() => flag("high")} className="rounded bg-emerald-400/10 px-1 text-[11px] font-medium text-emerald-300 hover:bg-emerald-400/15">mark trusted</button>}
+          <button onClick={() => setOpen(false)} className="text-[11px] text-faint">cancel</button>
         </>
       ) : (
-        <button onClick={() => setOpen(true)} title="Rate this source" className="text-[10px] text-slate-400 hover:text-slate-700">rate source</button>
+        <button onClick={() => setOpen(true)} title="Rate this source" className="text-[11px] text-faint hover:text-ink">rate source</button>
       )}
-      {err && <span className="text-[10px] text-red-600">{err}</span>}
+      {err && <span className="text-[11px] text-red-300">{err}</span>}
     </span>
   );
 }

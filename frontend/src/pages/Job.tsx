@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from "react";
-import { useParams } from "react-router-dom";
-import { api, fmtTime, TOPIC_LABEL, TOPIC_STYLE, TOPICS, type JobDetail, type Segment, type Topic, type VerdictValue } from "../api";
+import { Link, useParams } from "react-router-dom";
+import { api, finalVerdict, fmtTime, TOPIC_LABEL, TOPICS, type JobDetail, type Segment, type Topic, type VerdictValue } from "../api";
 import ClaimCard from "../components/ClaimCard";
 import ModelSelect from "../components/ModelSelect";
 import VerdictBadge, { VERDICT_STYLE } from "../components/VerdictBadge";
@@ -9,12 +9,12 @@ import PipelineProgress from "../components/PipelineProgress";
 import { PlatformBadge, StatusPill } from "./Home";
 
 const SPEAKER_COLORS = [
-  "bg-sky-100 text-sky-800",
-  "bg-violet-100 text-violet-800",
-  "bg-amber-100 text-amber-800",
-  "bg-rose-100 text-rose-800",
-  "bg-teal-100 text-teal-800",
-  "bg-indigo-100 text-indigo-800",
+  "bg-sky-400/15 text-sky-300",
+  "bg-violet-400/15 text-violet-300",
+  "bg-amber-400/15 text-amber-300",
+  "bg-rose-400/15 text-rose-300",
+  "bg-teal-400/15 text-teal-300",
+  "bg-indigo-400/15 text-indigo-300",
 ];
 
 type Filter = "all" | "checkable" | "checked" | "unchecked";
@@ -22,7 +22,7 @@ type Filter = "all" | "checkable" | "checked" | "unchecked";
 function isBusy(d: JobDetail | null) {
   if (!d) return true;
   if (!["done", "error"].includes(d.job.status)) return true;
-  return d.claims.some((c) => c.checks.some((k) => k.status === "pending" || k.status === "running"));
+  return d.claims.some((c) => c.checks.some((k) => [k.status, k.defense?.status].some((x) => x === "pending" || x === "running")));
 }
 
 /** Merge consecutive segments of the same speaker into paragraphs. */
@@ -30,7 +30,7 @@ function paragraphs(segments: Segment[]) {
   const out: { speaker: string | null; start: number; text: string }[] = [];
   for (const s of segments) {
     const last = out[out.length - 1];
-    if (last && last.speaker === s.speaker && s.start - last.start < 60) last.text += " " + s.text;
+    if (last && last.speaker === s.speaker && s.start - last.start < 60) last.text += (s.speaker === "POST" ? "\n" : " ") + s.text;
     else out.push({ speaker: s.speaker, start: s.start, text: s.text });
   }
   return out;
@@ -70,12 +70,14 @@ function locateClaim(paras: { start: number; text: string }[], quote: string, ts
 export default function JobPage() {
   const id = Number(useParams().id);
   const { data, error, refresh } = usePolling(() => api.getJob(id), 2000, isBusy, [id]);
-  const { extractModel: defaultExtractModel } = useProviders();
+  const { providers, extractModel: defaultExtractModel, checkModel, setCheckModel } = useProviders();
   const [filter, setFilter] = useState<Filter>("checkable");
   const [showHidden, setShowHidden] = useState(false);
   /** Selected topic tags; empty = all claims. A claim matches if it has any selected topic. */
   const [topics, setTopics] = useState<Topic[]>([]);
   const [extractModel, setExtractModel] = useState("");
+  const [whisperModel, setWhisperModel] = useState("");
+  const [redoError, setRedoError] = useState("");
   const audioRef = useRef<HTMLAudioElement>(null);
   const transcriptRef = useRef<HTMLDivElement>(null);
   /** Highlighted transcript paragraph (-2 = caption/description) plus the quote to mark in it. */
@@ -89,7 +91,7 @@ export default function JobPage() {
     return [...set];
   }, [data]);
   const speakerColor = (s: string | null) =>
-    s === "CAPTION" ? "bg-slate-200 text-slate-700" : s ? SPEAKER_COLORS[speakers.indexOf(s) % SPEAKER_COLORS.length] : "bg-slate-100";
+    s === "CAPTION" ? "bg-line text-ink" : s ? SPEAKER_COLORS[speakers.indexOf(s) % SPEAKER_COLORS.length] : "bg-raised";
 
   const seek = (t: number) => {
     if (audioRef.current) {
@@ -120,17 +122,27 @@ export default function JobPage() {
     return (
       <>
         {text.slice(0, range[0])}
-        <mark className="rounded bg-amber-200/80 px-0.5 text-slate-900">{text.slice(range[0], range[1])}</mark>
+        <mark className="rounded bg-amber-300/30 px-0.5 text-amber-100">{text.slice(range[0], range[1])}</mark>
         {text.slice(range[1])}
       </>
     );
   };
   const paraClass = (para: number) =>
-    `-mx-2 rounded-lg px-2 py-1 transition-colors duration-500 ${focus?.para === para ? "bg-amber-50 ring-1 ring-amber-200" : ""}`;
+    `-mx-2 rounded-lg px-2 py-1 transition-colors duration-500 ${focus?.para === para ? "bg-amber-400/10 ring-1 ring-amber-400/30" : ""}`;
 
-  if (error && !data) return <p className="text-red-600">{error}</p>;
-  if (!data) return <p className="text-slate-500">Loading…</p>;
+  if (error && !data) return <p className="text-red-300">{error}</p>;
+  if (!data)
+    return (
+      <div className="space-y-5" aria-busy="true" aria-label="Loading video">
+        <div className="card h-28 animate-pulse" />
+        <div className="grid gap-5 lg:grid-cols-5">
+          <div className="card h-96 animate-pulse lg:col-span-3" />
+          <div className="card h-96 animate-pulse lg:col-span-2" />
+        </div>
+      </div>
+    );
   const { job, segments, claims } = data;
+  const isPost = !job.audio_path && (!!job.step || segments.length > 0);
 
   const latest = (c: (typeof claims)[number]) => c.checks.find((k) => k.status === "done");
   const topicCount = (t: Topic) => claims.filter((c) => !c.hidden && (c.topics ?? []).includes(t)).length;
@@ -144,29 +156,54 @@ export default function JobPage() {
     return true;
   });
   const summary = claims.reduce<Partial<Record<VerdictValue, number>>>((acc, c) => {
-    const v = latest(c)?.verdict;
+    const l = latest(c);
+    const v = l && finalVerdict(l);
     if (v && !c.hidden) acc[v] = (acc[v] ?? 0) + 1;
     return acc;
   }, {});
 
-  const reextract = async () => {
-    await api.reextract(id, extractModel || undefined);
+  const redoExtractModel = extractModel || job.extraction_model || defaultExtractModel;
+  const redo = async (step: "download" | "transcribe" | "extract") => {
+    const checks = claims.reduce((n, c) => n + c.checks.length, 0);
+    if (checks && !confirm(`This replaces all claims and deletes their ${checks} check(s). Continue?`)) return;
+    try {
+      await api.redoStep(id, step, {
+        transcription_model: whisperModel.trim() || undefined,
+        extraction_model: redoExtractModel || undefined,
+      });
+      setRedoError("");
+      setWhisperModel("");
+    } catch (e) {
+      setRedoError((e as Error).message);
+    }
     refresh();
   };
+  const redoButton = (step: "download" | "transcribe" | "extract", label: string, enabled = true) => (
+    <button
+      onClick={() => redo(step)}
+      disabled={!enabled}
+      className="btn btn-ghost"
+    >
+      {label}
+    </button>
+  );
 
   return (
     <div className="space-y-5">
-      <div className="card p-5 sm:p-6">
+      <div>
+        <Link to="/" className="mb-3 inline-block text-sm text-muted hover:text-ink hover:underline">Back to all checks</Link>
         <div className="flex flex-wrap items-start gap-3">
           <div className="min-w-0 flex-1">
             <div className="mb-1.5 flex items-center gap-2">
               <PlatformBadge platform={job.platform} />
-              <a href={job.url} target="_blank" rel="noreferrer" className="truncate text-xs text-slate-400 hover:text-sky-700 hover:underline">
-                {job.url}
-              </a>
+              {job.url && (
+                <a href={job.url} target="_blank" rel="noreferrer" className="truncate text-sm text-faint hover:text-ink hover:underline">
+                  {job.url}
+                </a>
+              )}
             </div>
             <h1 className="text-xl font-semibold leading-tight sm:text-2xl">{job.title || "Untitled"}</h1>
-            <div className="mt-1 text-sm text-slate-500">
+            <div className="mt-1 text-sm text-muted">
               {[job.uploader, fmtTime(job.duration), job.language?.toUpperCase()].filter(Boolean).join(" · ")}
             </div>
           </div>
@@ -178,24 +215,51 @@ export default function JobPage() {
           </div>
         )}
         {job.status === "done" && job.error && (
-          <div className="mt-4 flex flex-wrap items-start gap-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900 ring-1 ring-amber-200">
-            <pre className="min-w-0 flex-1 whitespace-pre-wrap font-sans">{job.error}</pre>
+          <div className="mt-4 flex flex-wrap items-start gap-3 rounded-lg bg-amber-400/10 p-3 text-sm text-amber-300 ring-1 ring-amber-400/30">
+            <pre className="min-w-0 flex-1 basis-64 whitespace-pre-wrap break-words font-sans">{job.error}</pre>
             <button
               onClick={() => api.retryJob(id).then(refresh)}
-              title="Re-runs transcription with the saved audio, then extracts claims again"
-              className="rounded-md bg-amber-600 px-3 py-1.5 font-medium text-white shadow-sm hover:bg-amber-700"
+              title={`${isPost ? "Reads the saved post" : "Re-runs transcription with the saved audio"}, then extracts claims again`}
+              className="btn btn-ghost"
             >
-              Re-transcribe
+              {isPost ? "Read again" : "Re-transcribe"}
             </button>
           </div>
         )}
-        {job.audio_path && <audio ref={audioRef} src={`/api/jobs/${id}/audio`} controls className="mt-4 h-10 w-full" />}
+        {(job.status === "done" || job.status === "error") && (
+          <details className="mt-4 text-sm text-muted open:rounded-xl open:border open:border-line open:bg-surface open:p-4">
+            <summary className="cursor-pointer font-medium">Redo a step</summary>
+            <p className="mt-2 text-muted">
+              The steps after it run again too, with the models chosen here. New claims replace the current claims and their checks.
+            </p>
+            <div className="mt-3 grid items-center gap-2 sm:grid-cols-[10rem_minmax(0,20rem)]">
+              {redoButton("download", "Download")}
+              <span className="text-faint">{job.platform === "recording" ? "Converts the recording again" : "Fetches the link again"}</span>
+              {redoButton("transcribe", isPost ? "Read post" : "Transcribe", !!job.audio_path || !!job.step)}
+              {isPost ? <span className="text-faint">Reads the text and images again</span> : <input
+                list="whisper-models"
+                aria-label="Whisper model"
+                value={whisperModel}
+                onChange={(e) => setWhisperModel(e.target.value)}
+                placeholder={job.transcription_model || providers?.transcription}
+                title="Pick a Whisper model or enter a Hugging Face repo in faster-whisper format. Empty keeps the model shown."
+                className="field min-w-0"
+              />}
+              <datalist id="whisper-models">
+                {providers?.transcription_models.map((m) => <option key={m} value={m} />)}
+              </datalist>
+              {redoButton("extract", "Extract claims", segments.length > 0 || job.step === "transcribe" || job.step === "extract")}
+              <ModelSelect value={redoExtractModel} onChange={setExtractModel} />
+            </div>
+            {redoError && <p role="alert" className="mt-2 text-red-300">{redoError}</p>}
+          </details>
+        )}
         {Object.keys(summary).length > 0 && (
-          <div className="mt-4 flex flex-wrap gap-2 border-t border-slate-100 pt-4">
+          <div className="mt-4 flex flex-wrap gap-x-4 gap-y-2">
             {(Object.keys(VERDICT_STYLE) as VerdictValue[])
               .filter((v) => summary[v])
               .map((v) => (
-                <span key={v} className="flex items-center gap-1 text-sm text-slate-600">
+                <span key={v} className="flex items-center gap-1 text-sm text-muted">
                   <VerdictBadge verdict={v} /> × {summary[v]}
                 </span>
               ))}
@@ -203,40 +267,49 @@ export default function JobPage() {
         )}
       </div>
 
-      <div className="grid gap-5 lg:grid-cols-5">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-5">
         <section className="lg:col-span-3">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+            <h2 className="text-lg font-semibold">Claims ({claims.filter((c) => !c.hidden).length})</h2>
+            <label className="flex min-w-0 max-w-full items-center gap-2 text-sm text-muted">
+              <span className="shrink-0">Check with</span>
+              <ModelSelect value={checkModel} onChange={setCheckModel} className="max-w-80" />
+            </label>
+          </div>
           <div className="mb-3 flex flex-wrap items-center gap-2">
-            <h2 className="mr-auto text-lg font-semibold">Claims ({claims.filter((c) => !c.hidden).length})</h2>
             {(["checkable", "unchecked", "checked", "all"] as Filter[]).map((f) => (
               <button
                 key={f}
                 onClick={() => setFilter(f)}
-                className={`rounded-lg px-2.5 py-1 text-sm capitalize transition ${filter === f ? "bg-slate-900 text-white shadow-sm" : "bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-50"}`}
+                aria-pressed={filter === f}
+                className={`chip capitalize ${filter === f ? "chip-on" : ""}`}
               >
                 {f}
               </button>
             ))}
-            <label className="flex items-center gap-1 text-sm text-slate-500">
-              <input type="checkbox" checked={showHidden} onChange={(e) => setShowHidden(e.target.checked)} /> hidden
+            <label className="ml-1 flex items-center gap-2 text-sm text-muted">
+              <input type="checkbox" checked={showHidden} onChange={(e) => setShowHidden(e.target.checked)} /> Show hidden
             </label>
           </div>
-          <div className="mb-3 flex flex-wrap items-center gap-1.5 text-sm">
-            <span className="mr-1 text-xs font-medium uppercase tracking-wide text-slate-400">Topics</span>
+          <div className="mb-4 flex flex-wrap items-center gap-2">
+            <span className="text-sm text-muted">Topics</span>
             <button
               onClick={() => setTopics([])}
-              className={`rounded-full px-2.5 py-0.5 transition ${topics.length === 0 ? "bg-slate-900 text-white shadow-sm" : "bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-50"}`}
+              aria-pressed={topics.length === 0}
+              className={`chip ${topics.length === 0 ? "chip-on" : ""}`}
             >
               All
             </button>
             {TOPICS.map((t) => {
               const on = topics.includes(t);
               const n = topicCount(t);
+              if (n === 0 && !on) return null;
               return (
                 <button
                   key={t}
                   onClick={() => toggleTopic(t)}
-                  disabled={n === 0 && !on}
-                  className={`rounded-full px-2.5 py-0.5 transition disabled:cursor-default disabled:opacity-40 ${on ? `${TOPIC_STYLE[t]} ring-2 ring-current` : "bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-50"}`}
+                  aria-pressed={on}
+                  className={`chip ${on ? "chip-on" : ""}`}
                 >
                   {TOPIC_LABEL[t]} <span className="text-xs opacity-60">{n}</span>
                 </button>
@@ -245,50 +318,46 @@ export default function JobPage() {
           </div>
           <div className="space-y-3">
             {visible.map((c) => (
-              <ClaimCard key={c.id} claim={c} speakerColor={speakerColor} onChange={refresh} onSeek={seek} onLocate={() => locate(c)} />
+              <ClaimCard key={c.id} claim={c} speakerColor={speakerColor} onChange={refresh} onSeek={isPost ? undefined : seek} onLocate={() => locate(c)} />
             ))}
             {job.status !== "done" && job.status !== "error" && claims.length === 0 && (
-              <div className="card p-6 text-center text-sm text-slate-500">Claims will appear here once extraction finishes.</div>
+              <div className="card p-6 text-center text-sm text-muted">Claims will appear here once extraction finishes.</div>
             )}
             {job.status === "done" && visible.length === 0 && (
-              <p className="card border-dashed p-6 text-center text-sm text-slate-500">No claims match this filter.</p>
+              <p className="card border-dashed p-6 text-center text-sm text-muted">No claims match these filters. Choose “all” and clear the topics to see everything.</p>
             )}
           </div>
-          {(job.status === "done" || job.status === "error") && (job.step === "transcribe" || job.step === "extract") && (
-            <div className="mt-4 flex flex-wrap items-center gap-2 text-sm text-slate-500">
-              Re-extract claims with
-              <ModelSelect value={extractModel || job.extraction_model || defaultExtractModel} onChange={setExtractModel} className="max-w-56" />
-              <button onClick={reextract} className="rounded-lg bg-white px-3 py-1.5 ring-1 ring-slate-300 hover:bg-slate-100">
-                Re-extract (replaces claims)
-              </button>
-            </div>
-          )}
         </section>
 
-        <section className="lg:col-span-2">
-          <h2 className="mb-3 text-lg font-semibold">Transcript</h2>
-          <div ref={transcriptRef} className="card max-h-[75vh] scroll-mt-20 space-y-3 overflow-y-auto p-4 text-sm lg:sticky lg:top-20">
+        <section className="lg:sticky lg:top-20 lg:col-span-2 lg:self-start">
+          <h2 className="mb-3 text-lg font-semibold">{isPost ? "Post" : "Transcript"}</h2>
+          <div ref={transcriptRef} className="card max-h-[75vh] scroll-mt-20 space-y-3 overflow-y-auto p-4 text-sm lg:max-h-[calc(100vh-12rem)]">
             {job.description && (
               <div data-para={-2} className={paraClass(-2)}>
                 <span className={`rounded px-1.5 py-0.5 text-xs font-semibold ${speakerColor("CAPTION")}`}>CAPTION</span>
-                <p className="mt-1 whitespace-pre-line text-slate-600">{renderText(job.description, -2)}</p>
+                <p className="mt-1 whitespace-pre-line text-muted">{renderText(job.description, -2)}</p>
               </div>
             )}
             {paras.map((p, i) => (
               <div key={i} data-para={i} className={paraClass(i)}>
                 <div className="flex items-center gap-2">
                   <span className={`rounded px-1.5 py-0.5 text-xs font-semibold ${speakerColor(p.speaker)}`}>{p.speaker ?? "Speaker"}</span>
-                  <button onClick={() => seek(p.start)} className="font-mono text-xs text-slate-400 hover:text-sky-700">{fmtTime(p.start)}</button>
+                  {!isPost && <button onClick={() => seek(p.start)} className="cursor-pointer text-xs tabular-nums text-faint hover:text-accent-strong">{fmtTime(p.start)}</button>}
                 </div>
-                <p className="mt-1 leading-relaxed text-slate-700">{renderText(p.text, i)}</p>
+                <p className="mt-1 whitespace-pre-line leading-relaxed text-ink">{renderText(p.text, i)}</p>
               </div>
             ))}
             {!segments.length && (
-              <p className="text-slate-400">{job.status === "error" ? "No transcript was saved." : "Transcript will appear here after transcription."}</p>
+              <p className="text-faint">{job.status === "error" ? "No transcript was saved." : "Transcript will appear here after transcription."}</p>
             )}
           </div>
         </section>
       </div>
+      {job.audio_path && (
+        <div className="sticky bottom-3 z-10 rounded-xl border border-line bg-raised p-2 shadow-lg shadow-black/40">
+          <audio ref={audioRef} src={`/api/jobs/${id}/audio`} controls aria-label="Audio" className="h-10 w-full" />
+        </div>
+      )}
     </div>
   );
 }

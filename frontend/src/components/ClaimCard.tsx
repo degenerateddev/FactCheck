@@ -282,6 +282,13 @@ function domainOf(url: string) {
   }
 }
 
+const AUTHOR_SUPPORT = {
+  yes: ["linked by post · backs the claim", "bg-emerald-400/10 text-emerald-300"],
+  partly: ["linked by post · only partly backs it", "bg-amber-400/10 text-amber-300"],
+  no: ["linked by post · does not say this", "bg-red-400/10 text-red-300"],
+  unclear: ["linked by post · unclear", "bg-white/5 text-muted"],
+} as const;
+
 /** Reliability badge + inline control to put the source's domain on the user's source list. */
 function CredBadge({ s }: { s: Source }) {
   const [open, setOpen] = useState(false);
@@ -304,6 +311,11 @@ function CredBadge({ s }: { s: Source }) {
 
   return (
     <span className="ml-1 inline-flex flex-wrap items-center gap-1 align-middle">
+      {s.author_support && (
+        <span className={`rounded px-1 text-[11px] font-semibold uppercase ${(AUTHOR_SUPPORT[s.author_support] ?? AUTHOR_SUPPORT.unclear)[1]}`}>
+          {(AUTHOR_SUPPORT[s.author_support] ?? AUTHOR_SUPPORT.unclear)[0]}
+        </span>
+      )}
       {(tier !== "unknown" || s.copies) ? (
         <span title={s.credibility_reason} className={`rounded px-1 text-[11px] font-semibold uppercase ${TIER_STYLE[tier]}`}>
           {tier === "low" ? "propaganda / unreliable" : tier === "high" ? "trusted" : "unrated"}

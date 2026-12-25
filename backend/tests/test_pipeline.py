@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from app.pipeline import check as check_mod
 from app.pipeline.check import Verdict, check_claim
 from app.pipeline.claims import chunk_lines, extract_claims, format_lines
@@ -194,3 +196,66 @@ def test_judge_reads_uncited_original_sources_and_current_ratings(fake_llm, monk
         settings_store.delete_rule("flagged.example")
     assert "SOURCE RELIABILITY: LOW" in out.split("[2]")[0]  # re-rated with the current list
     assert "not cited by it" in out and "overlooked text" in out
+
+
+def test_find_links_unwraps_redirects_and_trims():
+    from app.pipeline.linked import find_links
+    text = ("Quellen: https://rki.de/studie.html, (https://example.org/a) "
+            "https://l.facebook.com/l.php?u=https%3A%2F%2Fwho.int%2Fx&h=1 https://rki.de/studie.html")
+    assert find_links(None, text) == ["https://rki.de/studie.html", "https://example.org/a", "https://who.int/x"]
+
+
+def test_linked_sources_follow_collections_and_are_assessed(fake_llm, monkeypatch):
+    from app.pipeline import linked
+    pages = {
+        "https://linktr.ee/x": ("My sources", [("Study on X", "https://journal.org/x"), ("Shop", "https://shop.com")]),
+        "https://journal.org/x": ("The study found no effect of X.", []),
+        "https://dead.example": ("", []),
+    }
+    fetched = []
+    monkeypatch.setattr(linked, "fetch_page", lambda url, n: fetched.append(url) or pages[url])
+    linked._page.cache_clear()
+    linked.source_links.cache_clear()
+    replies, calls = fake_llm
+    replies.append(json.dumps({"queries": ["q"]}))
+    # source classifier: the shop and Patreon links are not sources; a URL not in the text is ignored
+    replies.append(json.dumps({"urls": ["https://linktr.ee/x", "https://dead.example", "https://invented.example"]}))
+    # picks: one real collection entry, one invented URL that must not be fetched
+    replies.append(json.dumps({"urls": ["https://journal.org/x", "https://made-up.example"]}))
+    replies.append(json.dumps({"verdict": "false", "confidence": 0.8, "reasoning": "The cited study says the opposite.",
+                               "sources": [{"id": 1, "quote": "no effect"}],
+                               "author_sources": [{"id": 1, "supports": "no", "note": "It found no effect."}]}))
+    monkeypatch.setattr(check_mod, "gather_evidence", lambda *a, **k: [SearchResult(url="https://a.b", title="t")])
+    text = ("X causes Y, see the study.\nQuellen: https://linktr.ee/x https://dead.example\n"
+            "Merch: https://shop.example/store  Unterstütze mich: https://patreon.com/me")
+    res = check_claim("X causes Y.", "fake/model", post_text=text)
+    assert "Quellen:" in calls[1][1]["content"] and "https://shop.example/store" in calls[1][1]["content"]
+    assert set(fetched) == {"https://linktr.ee/x", "https://dead.example", "https://journal.org/x"}
+    assert "LISTED IN A SOURCE COLLECTION THE POST/VIDEO LINKED (https://linktr.ee/x)" in calls[3][1]["content"]
+    assert "author_sources" in calls[3][1]["content"]
+    assert "https://journal.org/x: does NOT say what is claimed. It found no effect." in res["reasoning"]
+    assert "https://dead.example: could not be read" in res["reasoning"]
+    src = {s["url"]: s for s in res["sources"]}
+    assert src["https://journal.org/x"]["author_support"] == "no" and "made-up.example" not in str(src)
+    assert "author_support" not in src["https://a.b"]
+
+
+def test_check_without_links_makes_no_extra_call(fake_llm, monkeypatch):
+    replies, calls = fake_llm
+    replies.append(json.dumps({"queries": ["q"]}))
+    replies.append(json.dumps({"verdict": "true", "confidence": 0.5, "reasoning": "ok", "sources": [{"id": 1}]}))
+    monkeypatch.setattr(check_mod, "gather_evidence", lambda *a, **k: [SearchResult(url="https://a.b", title="t")])
+    res = check_claim("X", "fake/model")
+    assert len(calls) == 2 and "linked in the post" not in res["reasoning"]
+
+
+def test_post_without_source_links_skips_reading(fake_llm, monkeypatch):
+    from app.pipeline import linked
+    linked.source_links.cache_clear()
+    monkeypatch.setattr(linked, "fetch_page", lambda *a: pytest.fail("non-source link fetched"))
+    replies, calls = fake_llm
+    replies += [json.dumps({"queries": ["q"]}), json.dumps({"urls": []}),
+                json.dumps({"verdict": "true", "confidence": 0.5, "reasoning": "ok", "sources": [{"id": 1}]})]
+    monkeypatch.setattr(check_mod, "gather_evidence", lambda *a, **k: [SearchResult(url="https://a.b", title="t")])
+    res = check_claim("X", "fake/model", post_text="Abonniere! Shop: https://shop.example")
+    assert len(calls) == 3 and "linked in the post" not in res["reasoning"]

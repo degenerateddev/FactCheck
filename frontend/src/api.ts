@@ -43,6 +43,8 @@ export interface Source {
   credibility?: "high" | "unknown" | "low";
   credibility_reason?: string;
   copies?: number;
+  /** Set when the post/video linked this source itself: does it back the claim, per the verdict model */
+  author_support?: "yes" | "partly" | "no" | "unclear";
 }
 
 export type Tier = "high" | "unknown" | "low";

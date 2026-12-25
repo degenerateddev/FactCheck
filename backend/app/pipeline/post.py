@@ -50,6 +50,12 @@ def parse_twitter(data: dict, status: dict, twid: str) -> dict:
     if quoted:
         text += f"\n\nQuoted post by someone else: {quoted}"
     media = (status.get("extended_entities") or {}).get("media") or []
+    # Links in the text are t.co short links; put back their real targets (they may be the post's sources)
+    for u in (u for urls in _find([status, note], "urls") if isinstance(urls, list) for u in urls if isinstance(u, dict)):
+        if u.get("url") and u.get("expanded_url"):
+            text = text.replace(u["url"], u["expanded_url"])
+    for m in media:  # the link to the post's own picture is not a source
+        text = text.replace(m.get("url") or "\0", "").strip()
     return {"text": html.unescape(text), "uploader": (status.get("user") or {}).get("name"),
             "images": [m["media_url_https"] for m in media if m.get("media_url_https")]}
 

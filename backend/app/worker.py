@@ -160,7 +160,8 @@ def run_job(job_id: int):
 
 
 def _load_check(check_id: int):
-    """(check, claim, job, segments) plus the context and what-was-said text a check or defense gets."""
+    """(check, claim, job, context, said, post_text): what a check or defense gets; post_text = the description or
+    post text, where the post/video may link its sources."""
     with session() as s:
         chk = s.get(Check, check_id)
         claim = s.get(Claim, chk.claim_id) if chk else None
@@ -168,23 +169,25 @@ def _load_check(check_id: int):
         segments = list(s.exec(select(Segment).where(Segment.job_id == claim.job_id).order_by(Segment.start))) if claim else []
     if not chk or not claim:
         return None
+    # A video's links are in its description; a post's are in its text (stored as segments)
+    post_text = "\n".join(x for x in [job and job.description, *(s.text for s in segments if job and not job.audio_path)] if x)
     context = " | ".join(x for x in [job.title, job.uploader, job.platform] if x) if job else None
     said = "\n".join(x for x in [
         claim.context and f"Meaning: {claim.context}",
         claim.quote and f"Original wording: {claim.quote}",
         segments and "Transcript: " + transcript_excerpt(segments, claim.timestamp, CHECK_TRANSCRIPT_CHARS)] if x)
-    return chk, claim, job, context, said
+    return chk, claim, job, context, said, post_text
 
 
 def run_check(check_id: int):
     loaded = _load_check(check_id)
     if not loaded:
         return
-    chk, claim, job, context, said = loaded
+    chk, claim, job, context, said, post_text = loaded
     try:
         _update(Check, check_id, status="running", progress="Starting")
         res = check_claim(claim.text, chk.model, speaker=claim.speaker, context=context, said=said,
-                          language=job.language if job else None,
+                          language=job.language if job else None, post_text=post_text,
                           on_progress=lambda m: _update(Check, check_id, progress=m))
         record_used_sources(res["sources"])
         _update(Check, check_id, status="done", progress="", **res)
@@ -197,7 +200,7 @@ def run_defense(check_id: int):
     loaded = _load_check(check_id)
     if not loaded or not loaded[0].defense:
         return
-    chk, claim, job, context, said = loaded
+    chk, claim, job, context, said, _ = loaded
     base = {"status": "running", "model": chk.defense.get("model") or chk.model}
 
     def progress(msg: str):

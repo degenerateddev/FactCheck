@@ -12,6 +12,7 @@ from ..llm import chat_json, resolve
 from ..search import SearchResult, fetch_text, get_search_provider, search_factchecks
 from ..search.credibility import TIER_ORDER, cluster_duplicates, rate
 from ..settings_store import DEFAULT_POLICY, get_policy, get_prompt, render_policy
+from .linked import linked_sources
 
 log = logging.getLogger(__name__)
 
@@ -27,11 +28,18 @@ class CitedSource(BaseModel):
     quote: str = ""
 
 
+class AuthorSourceCheck(BaseModel):
+    id: int
+    supports: str = "unclear"  # yes | partly | no | unclear
+    note: str = ""
+
+
 class Verdict(BaseModel):
     verdict: Literal["true", "mostly_true", "mixed", "mostly_false", "false", "unverifiable"]
     confidence: float = 0.5
     reasoning: str = ""
     sources: list[CitedSource] = Field(default_factory=list)
+    author_sources: list[AuthorSourceCheck] = Field(default_factory=list)
 
     @field_validator("verdict", mode="before")
     @classmethod
@@ -144,7 +152,8 @@ def format_evidence(evidence: list[SearchResult]) -> str:
 
 
 def check_claim(claim_text: str, model_spec: str, *, speaker: str | None = None, context: str | None = None,
-                said: str | None = None, language: str | None = None, on_progress=lambda m: None) -> dict:
+                said: str | None = None, language: str | None = None, post_text: str | None = None,
+                on_progress=lambda m: None) -> dict:
     provider, model = resolve(model_spec)
     today = date.today().isoformat()
     policy = get_policy()
@@ -162,6 +171,11 @@ def check_claim(claim_text: str, model_spec: str, *, speaker: str | None = None,
     queries = [x.strip() for x in q.queries if x.strip()][:3] or [claim_text]
 
     evidence = gather_evidence(claim_text, queries, language, on_progress, policy=policy)
+    author, unreadable = linked_sources(claim_text, post_text, model_spec, on_progress) if post_text else ([], [])
+    for e in author:  # kept whatever their rating: the user wants to see what the post's own sources say
+        r = rate(e.url, e.kind)
+        e.extra.update(tier=r.tier, tier_reason=r.reason, domain=r.domain)
+    evidence = author + [e for e in evidence if e.url not in {a.url for a in author}]
     if not evidence:
         if get_search_provider() is None:
             why = "No search provider is configured. Configure SearXNG or Tavily in config.yaml."
@@ -182,7 +196,8 @@ def check_claim(claim_text: str, model_spec: str, *, speaker: str | None = None,
                 "role": "user",
                 "content": f"Today: {today}\nContext (video): {context or '-'}\nSpeaker: {speaker or '-'}\n\n"
                            f"WHAT WAS SAID IN THE VIDEO:\n{said or '-'}\n\n"
-                           f"CLAIM: {claim_text}\n\nEVIDENCE:\n{format_evidence(evidence)}",
+                           f"CLAIM: {claim_text}\n\nEVIDENCE:\n{format_evidence(evidence)}"
+                           + (AUTHOR_SOURCES_TASK if author else ""),
             },
         ],
         Verdict,
@@ -200,13 +215,48 @@ def check_claim(claim_text: str, model_spec: str, *, speaker: str | None = None,
         confidence = min(confidence, 0.3)
         reasoning += "\n\n(Warning: the model cited no retrieved evidence for this verdict.)"
     verdict, confidence, reasoning = apply_credibility_guard(verdict, confidence, reasoning, v.sources, evidence, policy)
+    reasoning += author_sources_note(v.author_sources, evidence, unreadable)
     # Also expose retrieved-but-uncited evidence so the user can inspect it.
     cited = {s["url"] for s in sources}
     for e in evidence:
         if e.url not in cited:
             sources.append({"url": e.url, "title": e.title, "quote": "", "kind": e.kind,
                             "publisher": e.publisher, "rating": e.rating, "uncited": True, **_cred(e)})
+    # Mark the post's own sources with the model's judgement of whether they back the claim (shown in the UI).
+    support = {c.id: c.supports.strip().lower() for c in v.author_sources if c.supports.strip().lower() in _SUPPORT_TEXT}
+    author_ids = {e.url: i for i, e in enumerate(evidence, 1) if e.extra.get("author")}
+    for s in sources:
+        if s["url"] in author_ids:
+            s["author_support"] = support.get(author_ids[s["url"]], "unclear")
     return {"verdict": verdict, "confidence": confidence, "reasoning": reasoning, "queries": queries, "sources": sources}
+
+
+AUTHOR_SOURCES_TASK = """
+
+Items marked LINKED BY THE POST/VIDEO or LISTED IN A SOURCE COLLECTION were supplied by the post or video itself
+as its sources. Being linked does not make them right or relevant: read them critically. For EACH such item, add an
+entry to "author_sources": {"id": <evidence number>, "supports": "yes" | "partly" | "no" | "unclear", "note": "..."}.
+"yes" only if the source itself states what the claim states. Use "partly" or "no" when it says something weaker,
+narrower or different (other numbers, dates, places or groups, correlation presented as cause, a study's
+limitation left out, an opinion piece, or the topic is not mentioned at all), and say in the note what it really
+says. Only items rated "yes" or "partly" may support your verdict, and only as far as their reliability allows.
+If the post's own sources do not back the claim, say so in your reasoning."""
+
+_SUPPORT_TEXT = {"yes": "says what is claimed", "partly": "only partly backs the claim",
+                 "no": "does NOT say what is claimed", "unclear": "unclear whether it backs the claim"}
+
+
+def author_sources_note(checks: list[AuthorSourceCheck], evidence: list[SearchResult], unreadable: list[str]) -> str:
+    """The model's per-link assessment of the post's own sources, written into the reasoning for the user."""
+    by_id = {c.id: c for c in checks}
+    lines = []
+    for i, e in enumerate(evidence, 1):
+        if e.extra.get("author"):
+            c = by_id.get(i)
+            what = _SUPPORT_TEXT.get(c.supports.strip().lower(), c.supports) if c else "not assessed by the model"
+            lines.append(f"- [{i}] {e.url}: {what}" + (f". {c.note.strip()}" if c and c.note.strip() else ""))
+    lines += [f"- {u}: could not be read (PDF, paywall, login or blocked), not checked" for u in unreadable]
+    return "\n\nSources linked in the post/video:\n" + "\n".join(lines) if lines else ""
 
 
 def _cred(e: SearchResult) -> dict:

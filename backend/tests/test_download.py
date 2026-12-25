@@ -102,3 +102,10 @@ def test_dead_youtube_server_is_swapped_for_reachable_backup(monkeypatch):
     fmts = info["entries"][0]["formats"]
     assert fmts[0]["url"] == "https://rr5---sn-good.googlevideo.com/videoplayback?mn=sn-dead%2Csn-good&fvip=5&sig=x"
     assert fmts[1]["url"] == "https://www.example.com/a"
+
+
+def test_parse_twitter_expands_short_links_and_drops_media_link():
+    status = {"full_text": "Source: https://t.co/abc https://t.co/pic",
+              "entities": {"urls": [{"url": "https://t.co/abc", "expanded_url": "https://who.int/report"}]},
+              "extended_entities": {"media": [{"url": "https://t.co/pic", "media_url_https": "https://pbs/x.jpg"}]}}
+    assert parse_twitter({}, status, "1")["text"] == "Source: https://who.int/report"
